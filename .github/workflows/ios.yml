@@ -1,4 +1,5 @@
 name: iOS Build
+# Enabled for fork iOS IPA build & verification
 
 # ⚠️ 手动触发不挂 push/PR: macOS runner 排队久 (标准 runner 在 public 仓库不计费,
 # 但每次 push 都占一个 macOS 槽位会拖慢其它构建)。
