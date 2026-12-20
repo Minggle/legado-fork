@@ -3,11 +3,14 @@
 package io.legado.app.help
 
 import io.legado.app.utils.canonicalizeUri
+import platform.Foundation.NSThread
 import platform.Foundation.NSURL
 import platform.UIKit.UIApplication
 import platform.UIKit.UIPasteboard
 import platform.UIKit.UIViewController
 import platform.UIKit.UIWindow
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
 
 // iOS 平台 openURL / 剪贴板 / 顶层 vc 查找 工具 (对照 desktop java.awt.Desktop / Toolkit.systemClipboard)
 
@@ -16,9 +19,20 @@ import platform.UIKit.UIWindow
  *
  * url 先经 [canonicalizeUri] 做 RFC 3986 逐段合法化: NSURL 解析器对空格/非 ASCII/裸 `%`
  * 这类段内非法字符直接返回 nil, 不合法化就会“点了没反应”。
+ * 使用 3 参数异步版 `openURL:options:completionHandler:` (iOS 18+ 已强制拦截旧 1 参数同步版),
+ * 并确保在主线程调用。
  */
 fun openURL(url: String) {
-    NSURL.URLWithString(url.canonicalizeUri())?.let { UIApplication.sharedApplication().openURL(it) }
+    val nsUrl = NSURL.URLWithString(url.canonicalizeUri()) ?: return
+    val open = {
+        UIApplication.sharedApplication().openURL(
+            url = nsUrl,
+            options = emptyMap<Any?, Any?>(),
+            completionHandler = null,
+        )
+    }
+    if (NSThread.isMainThread) open()
+    else dispatch_async(dispatch_get_main_queue()) { open() }
 }
 
 /**
@@ -36,11 +50,15 @@ fun openURLIfPossible(url: String, onResult: (Boolean) -> Unit) {
         onResult(false)
         return
     }
-    UIApplication.sharedApplication().openURL(
-        url = nsUrl,
-        options = emptyMap<Any?, Any?>(),
-        completionHandler = { accepted -> onResult(accepted) },
-    )
+    val open = {
+        UIApplication.sharedApplication().openURL(
+            url = nsUrl,
+            options = emptyMap<Any?, Any?>(),
+            completionHandler = { accepted -> onResult(accepted) },
+        )
+    }
+    if (NSThread.isMainThread) open()
+    else dispatch_async(dispatch_get_main_queue()) { open() }
 }
 
 /** 复制文本到系统剪贴板 (对照 desktop Toolkit.systemClipboard.setContents)。 */

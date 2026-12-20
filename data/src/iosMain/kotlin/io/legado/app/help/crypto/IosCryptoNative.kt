@@ -52,17 +52,26 @@ import platform.Security.kSecAttrKeyTypeRSA
 internal object IosCryptoNative {
 
     /** ByteArray → CFDataRef (调用方持有, 用完 CFRelease)。 */
-    fun cfData(bytes: ByteArray): CFDataRef? = bytes.usePinned { pinned ->
-        CFDataCreate(kCFAllocatorDefault, pinned.addressOf(0).reinterpret<UByteVar>(), bytes.size.toLong())
+    fun cfData(bytes: ByteArray): CFDataRef? {
+        if (bytes.isEmpty()) return CFDataCreate(kCFAllocatorDefault, null, 0L)
+        return bytes.usePinned { pinned ->
+            CFDataCreate(kCFAllocatorDefault, pinned.addressOf(0).reinterpret<UByteVar>(), bytes.size.toLong())
+        }
     }
 
     /** ByteArray 片段 → CFDataRef (RSA 分块加密用, 调用方持有, 用完 CFRelease)。 */
-    fun cfData(bytes: ByteArray, off: Int, len: Int): CFDataRef = bytes.usePinned { pinned ->
-        CFDataCreate(
-            kCFAllocatorDefault,
-            pinned.addressOf(off).reinterpret<UByteVar>(),
-            len.toLong()
-        ) ?: throw UnsupportedOperationException("iOS crypto: CFDataCreate returned null")
+    fun cfData(bytes: ByteArray, off: Int, len: Int): CFDataRef {
+        if (len <= 0) {
+            return CFDataCreate(kCFAllocatorDefault, null, 0L)
+                ?: throw UnsupportedOperationException("iOS crypto: CFDataCreate returned null")
+        }
+        return bytes.usePinned { pinned ->
+            CFDataCreate(
+                kCFAllocatorDefault,
+                pinned.addressOf(off).reinterpret<UByteVar>(),
+                len.toLong()
+            ) ?: throw UnsupportedOperationException("iOS crypto: CFDataCreate returned null")
+        }
     }
 
     /** CFDataRef → ByteArray。 */

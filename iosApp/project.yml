@@ -175,7 +175,7 @@ targets:
               - public.movie
               - public.mpeg-4
               - public.mpeg-2-transport-stream
-              - public.quicktime-movie
+              - com.apple.quicktime-movie
               - public.avi
           - CFBundleTypeName: Video File
             CFBundleTypeRole: Viewer

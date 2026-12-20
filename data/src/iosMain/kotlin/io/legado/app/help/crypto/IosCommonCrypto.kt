@@ -69,10 +69,11 @@ internal object IosCommonCrypto {
         data: ByteArray
     ): ByteArray {
         if (data.isEmpty()) return ByteArray(0)
+        require(key.isNotEmpty()) { "IosCommonCrypto: key must not be empty" }
         val op = if (encrypt) kCCEncrypt else kCCDecrypt
         val alg = algorithmOf(algorithm)
         val ccMode = modeOf(mode)
-        val realIv = if (mode == "ECB") null else iv
+        val realIv = if (mode == "ECB" || iv == null || iv.isEmpty()) null else iv
         memScoped {
             val cryptorPtr = alloc<CCCryptorRefVar>()
             val status = if (realIv == null) {
@@ -136,9 +137,10 @@ internal object IosCommonCrypto {
                 "IosCommonCrypto: unsupported digest '$algorithm' (SM3/SHA3 走纯 Kotlin 侧车)"
             )
         }
+        val dataBuf = if (data.isEmpty()) EMPTY_BUF else data
         memScoped {
             out.usePinned { mp ->
-                data.usePinned { dp ->
+                dataBuf.usePinned { dp ->
                     val ret = when (algorithm) {
                         "MD5" -> CC_MD5(dp.addressOf(0), data.size.convert(), mp.addressOf(0).reinterpret<UByteVar>())
                         "SHA1" -> CC_SHA1(dp.addressOf(0), data.size.convert(), mp.addressOf(0).reinterpret<UByteVar>())
@@ -167,10 +169,12 @@ internal object IosCommonCrypto {
                 else -> throw UnsupportedOperationException("IosCommonCrypto: unsupported HMAC '$algorithm'")
             }
         )
+        val keyBuf = if (key.isEmpty()) EMPTY_BUF else key
+        val dataBuf = if (data.isEmpty()) EMPTY_BUF else data
         memScoped {
             out.usePinned { mp ->
-                key.usePinned { kp ->
-                    data.usePinned { dp ->
+                keyBuf.usePinned { kp ->
+                    dataBuf.usePinned { dp ->
                         CCHmac(
                             hmacAlg(algorithm).convert(),
                             kp.addressOf(0), key.size.convert(),
@@ -229,4 +233,7 @@ internal object IosCommonCrypto {
 
     /** Update/Final 各可能多写一块 padding, 输出缓冲留足余量。 */
     private const val BLOCK_PAD = 32
+
+    /** 空 ByteArray 在 K/N 下不能调 addressOf(0), 用 1 字节占位缓冲配合 length=0 传给 CommonCrypto。 */
+    private val EMPTY_BUF = ByteArray(1)
 }

@@ -11,9 +11,15 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
+import io.legado.app.constant.AppLog
+import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.getUserAgent
 import io.legado.app.help.http.CookieStoreProviders
 import io.legado.app.utils.canonicalizeUri
+import kotlinx.cinterop.toKString
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import platform.CoreGraphics.CGRectMake
 import platform.Foundation.NSHTTPCookie
 import platform.Foundation.NSMutableURLRequest
@@ -128,6 +134,15 @@ private fun loadWithHeaders(webView: WKWebView, config: WebViewConfig) {
     webView.loadRequest(request)
 }
 
+/** cookie 回写走 IO, 不占主线程 (对照 IosBackstageWebView.cookieScope)。 */
+private val webViewCookieScope = CoroutineScope(SupervisorJob() + IoDispatcher)
+
+/** getAllCookies 返回整个 dataStore 的 cookie, 按页面 host 过滤 (对齐 CookieManager.getCookie(url))。 */
+private fun matchesCookieHost(host: String, domain: String): Boolean {
+    val bare = domain.removePrefix(".")
+    return host == bare || host.endsWith(".$bare")
+}
+
 /**
  * WKNavigationDelegate: 仅监听 didFinish, 取 WKHTTPCookieStore cookie 同步到业务层 store,
  * 并回调 [WebViewCallbacks.onPageFinished]。
@@ -145,18 +160,25 @@ private class WebViewNavDelegate(
         didFinishNavigation: WKNavigation?,
     ) {
         val url = webView.URL?.absoluteString ?: return
+        val host = webView.URL?.host
         val cfg = config()
-        val store = webView.configuration.websiteDataStore.httpCookieStore
-        store.getAllCookies { cookies ->
-            // 拼接 "k=v; k=v" 形式 (对照 Android CookieManager.getCookie 输出格式)
-            val cookieString = cookies.orEmpty().joinToString("; ") {
-                val cookie = it as NSHTTPCookie
-                "${cookie.name}=${cookie.value}"
-            }
-            if (cookieString.isNotBlank()) {
-                CookieStoreProviders.get()?.setCookie(url, cookieString)
-                if (cfg.isLogin) {
-                    CookieStoreProviders.get()?.setCookie(cfg.sourceKey, cookieString)
+        if (host != null) {
+            val store = webView.configuration.websiteDataStore.httpCookieStore
+            store.getAllCookies { cookies ->
+                // 拼接 "k=v; k=v" 形式 (对照 Android CookieManager.getCookie 输出格式), 仅保留当前域名
+                val cookieString = cookies.orEmpty()
+                    .filterIsInstance<NSHTTPCookie>()
+                    .filter { matchesCookieHost(host, it.domain) }
+                    .joinToString("; ") { "${it.name}=${it.value}" }
+                if (cookieString.isNotBlank()) {
+                    webViewCookieScope.launch {
+                        runCatching {
+                            CookieStoreProviders.get()?.setCookie(url, cookieString)
+                            if (cfg.isLogin) {
+                                CookieStoreProviders.get()?.setCookie(cfg.sourceKey, cookieString)
+                            }
+                        }.onFailure { AppLog.put("iOS WebView cookie回写失败", it) }
+                    }
                 }
             }
         }
@@ -185,9 +207,17 @@ private class WebViewHostImpl(private val webView: WKWebView) : WebViewHost {
             onResult(
                 when {
                     error != null -> null
-                    // 布尔结果 (如 `!!window._cf_chl_opt`) 归一为 "true"/"false", 对齐 Android
+                    // 布尔结果 (如 `!!window._cf_chl_opt`) 归一为 "true"/"false", 对齐 Android;
+                    // 仅 objCType 为 "c"/"B" 的 NSNumber 才是布尔值, 其余按数值字符串返回
                     result is Boolean -> if (result) "true" else "false"
-                    result is NSNumber -> if (result.boolValue) "true" else "false"
+                    result is NSNumber -> {
+                        val type = result.objCType?.toKString()
+                        if (type == "c" || type == "B") {
+                            if (result.boolValue) "true" else "false"
+                        } else {
+                            result.stringValue
+                        }
+                    }
                     else -> result?.toString()
                 }
             )
