@@ -44,10 +44,14 @@ object BookInfo {
         SourceDebugLoggers.log(bookSource.bookSourceUrl, "≡获取成功:${baseUrl}")
         SourceDebugLoggers.log(bookSource.bookSourceUrl, body, state = 20, showTime = false)
         val analyzeRule = AnalyzeRuleFactories.create(book, bookSource)
-        analyzeRule.setContent(body).setBaseUrl(baseUrl)
-        analyzeRule.setRedirectUrl(redirectUrl)
-        analyzeRule.coroutineContext = currentCoroutineContext()
-        analyzeBookInfo(book, body, analyzeRule, bookSource, baseUrl, redirectUrl, canReName)
+        try {
+            analyzeRule.setContent(body).setBaseUrl(baseUrl)
+            analyzeRule.setRedirectUrl(redirectUrl)
+            analyzeRule.coroutineContext = currentCoroutineContext()
+            analyzeBookInfo(book, body, analyzeRule, bookSource, baseUrl, redirectUrl, canReName)
+        } finally {
+            analyzeRule.close()
+        }
     }
 
     suspend fun analyzeBookInfo(

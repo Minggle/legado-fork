@@ -4,6 +4,9 @@ import io.legado.app.help.file.AppFilesDirs
 import io.legado.app.help.source.SourceCacheProvider
 import io.legado.app.help.source.SourceCacheProviders
 import io.legado.app.utils.File
+import io.legado.app.utils.systemCurrentTimeMillis
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import okio.IOException
 
 /**
@@ -30,11 +33,9 @@ import okio.IOException
  *   与 desktop DesktopSourceCacheProvider 一致)
  * - asBinding: 返回自身 (与 desktop 一致, 供 JS bindings["cache"] 绑定调用)
  *
- * # 文件名转义
- * key 可能含 `:`/`/` 等非 POSIX 文件名字符 (如 `loginHeader_http://...`),
- * 用 [escapeKey] 把非 `[a-zA-Z0-9._-]` 字符替换为 `_`, 保证文件名合法。
- * 不同 key 转义后理论上可能冲突 (极低概率), stub 可接受; 后续若引入 Base64url
- * 转义可彻底消除冲突。
+ * # 文件名映射
+ * key 可能含 `:`/`/` 等非 POSIX 文件名字符或超长 URL (如 `v_https://...`),
+ * 用 [resolvePath] 计算 SHA-256 哈希 (`k_<64位hex>`), 彻底消除冲突与超 255 字节上限问题。
  *
  * # 与 desktop [io.legado.desktop.help.source.DesktopSourceCacheProvider] 区别
  * - desktop 持久层也用 in-memory Map (进程退出丢失), native 持久层用文件 (重启仍在)
@@ -67,57 +68,94 @@ class NativeSourceCacheProvider : SourceCacheProvider {
     }
 
     /**
-     * 内存层缓存 (对应 app 端 CacheManager.putMemory 的 LruCache 语义)。
-     *
-     * Kotlin/Native iOS/鸿蒙 target 无 java.util.concurrent.ConcurrentHashMap, 用普通 HashMap;
-     * stub 场景下调用方多为单协程串行访问 (与 [io.legado.app.utils.concurrent.newConcurrentSet]
-     * ios/ohos actual 实现策略一致), 若后续高频并发需用 kotlinx.atomicfu 加锁。
+     * 内存层缓存 (对应 app 端 CacheManager.putMemory 的 LruCache 语义), 由 [memoryLock] 保护并发访问。
      */
+    private val memoryLock = SynchronizedObject()
     private val memoryStore: HashMap<String, Any> = HashMap()
+
+    /** 持久层文件读写锁 (保护过期删除与原子写入之间的并发竞态)。 */
+    private val fileLock = SynchronizedObject()
 
     // ---- 持久层 (文件) ----
 
-    override fun get(key: String): String? {
+    override fun get(key: String): String? = synchronized(fileLock) {
         val file = File(resolvePath(key))
         if (!file.exists()) return null
         val bytes = file.readBytes()
         if (bytes.isEmpty()) return null
-        return bytes.decodeToString()
+        val raw = bytes.decodeToString()
+        if (raw.startsWith(TTL_PREFIX)) {
+            val nl = raw.indexOf('\n', startIndex = TTL_PREFIX.length)
+            if (nl < 0) {
+                file.delete()
+                return null
+            }
+            val deadline = raw.substring(TTL_PREFIX.length, nl).toLongOrNull()
+            if (deadline == null || (deadline > 0L && systemCurrentTimeMillis() > deadline)) {
+                file.delete()
+                return null
+            }
+            return raw.substring(nl + 1)
+        }
+        return raw
     }
 
     override fun put(key: String, value: String) {
+        writePersistent(key, value)
+    }
+
+    override fun put(key: String, value: String, saveTime: Int) {
+        if (saveTime <= 0) {
+            writePersistent(key, value)
+            return
+        }
+        val deadline = systemCurrentTimeMillis() + saveTime.toLong() * 1000L
+        writePersistent(key, "$TTL_PREFIX$deadline\n$value")
+    }
+
+    private fun writePersistent(key: String, payload: String) = synchronized(fileLock) {
         // 整份落盘 (同目录临时件 + 改名就位): 登录头/用户信息/书源变量按同一路径整读,
         // 直接覆盖写会在写完之前把条目截断, 读方会把半截内容当成已保存的值。
         // 落盘失败如实上抛: 调用方 (如 BaseSource.putLoginInfo) 靠它判定保存失败
         val path = resolvePath(key)
-        if (!writeTextAtomically(path, value)) {
+        if (!writeTextAtomically(path, payload)) {
             throw IOException("写入书源缓存失败: $path")
         }
     }
 
-    override fun delete(key: String) {
+    override fun delete(key: String) = synchronized(fileLock) {
         val file = File(resolvePath(key))
         if (file.exists()) {
             file.delete()
         }
     }
 
-    // ---- 内存层 (in-memory Map) ----
+    // ---- 内存层 (in-memory Map, 线程安全) ----
 
-    override fun getFromMemory(key: String): Any? = memoryStore[key]
+    override fun getFromMemory(key: String): Any? = synchronized(memoryLock) {
+        memoryStore[key]
+    }
 
     override fun putMemory(key: String, value: Any) {
-        memoryStore[key] = value
+        synchronized(memoryLock) {
+            memoryStore[key] = value
+        }
     }
 
     override fun deleteMemory(key: String) {
-        memoryStore.remove(key)
+        synchronized(memoryLock) {
+            memoryStore.remove(key)
+        }
     }
 
     override fun clearMemoryByPrefixes(prefixes: List<String>) {
-        memoryStore.keys
-            .filter { key -> prefixes.any { key.startsWith(it) } }
-            .forEach { memoryStore.remove(it) }
+        if (prefixes.isEmpty()) return
+        synchronized(memoryLock) {
+            val toRemove = memoryStore.keys.filter { key -> prefixes.any { key.startsWith(it) } }
+            for (key in toRemove) {
+                memoryStore.remove(key)
+            }
+        }
     }
 
     // ---- JS 绑定 ----
@@ -134,27 +172,18 @@ class NativeSourceCacheProvider : SourceCacheProvider {
     // ---- 工具 ----
 
     /**
-     * 解析 key 对应的缓存文件路径: `{cacheRoot}/{escapedKey}`。
+     * 解析 key 对应的缓存文件路径: `{cacheRoot}/k_{sha256Hex}`。
+     *
+     * 用 SHA-256 哈希 (66 字节 ASCII) 彻底消除字符替换冲突与超长 key 触发 POSIX/APFS
+     * 255 字节文件名上限导致的 IOException。
      */
     private fun resolvePath(key: String): String {
-        return "$cacheRoot/${escapeKey(key)}"
+        return "$cacheRoot/k_${JsExtensionsPlatform.sha256Hex(key.encodeToByteArray())}"
     }
 
-    /**
-     * 转义 key 为合法 POSIX 文件名: 非 `[a-zA-Z0-9._-]` 字符替换为 `_`。
-     *
-     * - 保留字母数字/点/下划线/连字符 (常见 key 前缀如 `loginHeader_`/`userInfo_`/`sourceVariable_`/`v_` 可读)
-     * - `:`/`/`/`?` 等 POSIX 非法字符替换为 `_` (避免 File 路径解析失败)
-     * - 极低概率冲突 (不同 key 转义后相同), stub 可接受
-     */
-    private fun escapeKey(key: String): String {
-        val sb = StringBuilder(key.length)
-        for (c in key) {
-            sb.append(
-                if (c.isLetterOrDigit() || c == '.' || c == '-' || c == '_') c else '_'
-            )
-        }
-        return sb.toString()
+    private companion object {
+        /** 带过期时间条目的内容前缀 (仅 saveTime > 0 时写入, 与无 TTL 原始文本零混淆)。 */
+        const val TTL_PREFIX = "\u0000LEGADO_TTL:"
     }
 }
 

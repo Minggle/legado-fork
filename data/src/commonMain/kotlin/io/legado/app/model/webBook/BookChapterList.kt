@@ -166,89 +166,93 @@ object BookChapterList {
         log: Boolean = false
     ): Pair<List<BookChapter>, List<String>> {
         val analyzeRule = AnalyzeRuleFactories.create(book, bookSource)
-        analyzeRule.setContent(body).setBaseUrl(baseUrl)
-        analyzeRule.setRedirectUrl(redirectUrl)
-        analyzeRule.coroutineContext = currentCoroutineContext()
-        //获取目录列表
-        val chapterList = arrayListOf<BookChapter>()
-        SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取目录列表", log)
-        val elements = analyzeRule.getElements(listRule)
-        SourceDebugLoggers.log(bookSource.bookSourceUrl, "└列表大小:${elements.size}", log)
-        //获取下一页链接
-        val nextUrlList = arrayListOf<String>()
-        val nextTocRule = tocRule.nextTocUrl
-        if (getNextUrl && !nextTocRule.isNullOrEmpty()) {
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取目录下一页列表", log)
-            analyzeRule.getStringList(nextTocRule, isUrl = true)?.let {
-                for (item in it) {
-                    if (item != redirectUrl) {
-                        nextUrlList.add(item)
+        return try {
+            analyzeRule.setContent(body).setBaseUrl(baseUrl)
+            analyzeRule.setRedirectUrl(redirectUrl)
+            analyzeRule.coroutineContext = currentCoroutineContext()
+            //获取目录列表
+            val chapterList = arrayListOf<BookChapter>()
+            SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取目录列表", log)
+            val elements = analyzeRule.getElements(listRule)
+            SourceDebugLoggers.log(bookSource.bookSourceUrl, "└列表大小:${elements.size}", log)
+            //获取下一页链接
+            val nextUrlList = arrayListOf<String>()
+            val nextTocRule = tocRule.nextTocUrl
+            if (getNextUrl && !nextTocRule.isNullOrEmpty()) {
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取目录下一页列表", log)
+                analyzeRule.getStringList(nextTocRule, isUrl = true)?.let {
+                    for (item in it) {
+                        if (item != redirectUrl) {
+                            nextUrlList.add(item)
+                        }
                     }
                 }
+                SourceDebugLoggers.log(
+                    bookSource.bookSourceUrl,
+                    "└" + nextUrlList.joinToString("，\n"),
+                    log
+                )
             }
-            SourceDebugLoggers.log(
-                bookSource.bookSourceUrl,
-                "└" + nextUrlList.joinToString("，\n"),
-                log
-            )
+            currentCoroutineContext().ensureActive()
+            if (elements.isNotEmpty()) {
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌解析目录列表", log)
+                val nameRule = analyzeRule.splitSourceRule(tocRule.chapterName)
+                val urlRule = analyzeRule.splitSourceRule(tocRule.chapterUrl)
+                val vipRule = analyzeRule.splitSourceRule(tocRule.isVip)
+                val payRule = analyzeRule.splitSourceRule(tocRule.isPay)
+                val upTimeRule = analyzeRule.splitSourceRule(tocRule.updateTime)
+                val isVolumeRule = analyzeRule.splitSourceRule(tocRule.isVolume)
+                elements.forEachIndexed { index, item ->
+                    currentCoroutineContext().ensureActive()
+                    analyzeRule.setContent(item)
+                    val bookChapter = BookChapter(bookUrl = book.bookUrl)
+                    analyzeRule.chapter = bookChapter
+                    bookChapter.title = analyzeRule.getString(nameRule)
+                    bookChapter.url = analyzeRule.getString(urlRule)
+                    bookChapter.tag = analyzeRule.getString(upTimeRule)
+                    val isVolume = analyzeRule.getString(isVolumeRule)
+                    bookChapter.isVolume = isVolume.isTrue()
+                    if (bookChapter.url.isEmpty()) {
+                        if (bookChapter.isVolume) {
+                            bookChapter.url = bookChapter.title + index
+                            SourceDebugLoggers.log(
+                                bookSource.bookSourceUrl,
+                                "⇒一级目录${index}未获取到url,使用标题替代"
+                            )
+                        } else {
+                            bookChapter.url = baseUrl
+                            SourceDebugLoggers.log(
+                                bookSource.bookSourceUrl,
+                                "⇒目录${index}未获取到url,使用baseUrl替代"
+                            )
+                        }
+                    }
+                    if (bookChapter.title.isNotEmpty()) {
+                        if (analyzeRule.getString(vipRule).isTrue()) {
+                            bookChapter.isVip = true
+                        }
+                        if (analyzeRule.getString(payRule).isTrue()) {
+                            bookChapter.isPay = true
+                        }
+                        chapterList.add(bookChapter)
+                    }
+                }
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "└目录列表解析完成", log)
+                if (chapterList.isEmpty()) {
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇章节列表为空", log)
+                } else {
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "≡首章信息", log)
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇章节名称:${chapterList[0].title}", log)
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇章节链接:${chapterList[0].url}", log)
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇章节信息:${chapterList[0].tag}", log)
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇是否VIP:${chapterList[0].isVip}", log)
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇是否购买:${chapterList[0].isPay}", log)
+                }
+            }
+            Pair(chapterList, nextUrlList)
+        } finally {
+            analyzeRule.close()
         }
-        currentCoroutineContext().ensureActive()
-        if (elements.isNotEmpty()) {
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌解析目录列表", log)
-            val nameRule = analyzeRule.splitSourceRule(tocRule.chapterName)
-            val urlRule = analyzeRule.splitSourceRule(tocRule.chapterUrl)
-            val vipRule = analyzeRule.splitSourceRule(tocRule.isVip)
-            val payRule = analyzeRule.splitSourceRule(tocRule.isPay)
-            val upTimeRule = analyzeRule.splitSourceRule(tocRule.updateTime)
-            val isVolumeRule = analyzeRule.splitSourceRule(tocRule.isVolume)
-            elements.forEachIndexed { index, item ->
-                currentCoroutineContext().ensureActive()
-                analyzeRule.setContent(item)
-                val bookChapter = BookChapter(bookUrl = book.bookUrl)
-                analyzeRule.chapter = bookChapter
-                bookChapter.title = analyzeRule.getString(nameRule)
-                bookChapter.url = analyzeRule.getString(urlRule)
-                bookChapter.tag = analyzeRule.getString(upTimeRule)
-                val isVolume = analyzeRule.getString(isVolumeRule)
-                bookChapter.isVolume = isVolume.isTrue()
-                if (bookChapter.url.isEmpty()) {
-                    if (bookChapter.isVolume) {
-                        bookChapter.url = bookChapter.title + index
-                        SourceDebugLoggers.log(
-                            bookSource.bookSourceUrl,
-                            "⇒一级目录${index}未获取到url,使用标题替代"
-                        )
-                    } else {
-                        bookChapter.url = baseUrl
-                        SourceDebugLoggers.log(
-                            bookSource.bookSourceUrl,
-                            "⇒目录${index}未获取到url,使用baseUrl替代"
-                        )
-                    }
-                }
-                if (bookChapter.title.isNotEmpty()) {
-                    if (analyzeRule.getString(vipRule).isTrue()) {
-                        bookChapter.isVip = true
-                    }
-                    if (analyzeRule.getString(payRule).isTrue()) {
-                        bookChapter.isPay = true
-                    }
-                    chapterList.add(bookChapter)
-                }
-            }
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "└目录列表解析完成", log)
-            if (chapterList.isEmpty()) {
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇章节列表为空", log)
-            } else {
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "≡首章信息", log)
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇章节名称:${chapterList[0].title}", log)
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇章节链接:${chapterList[0].url}", log)
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇章节信息:${chapterList[0].tag}", log)
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇是否VIP:${chapterList[0].isVip}", log)
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇是否购买:${chapterList[0].isPay}", log)
-            }
-        }
-        return Pair(chapterList, nextUrlList)
     }
 
     private suspend fun getWordCount(list: ArrayList<BookChapter>, book: Book) {

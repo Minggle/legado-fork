@@ -56,138 +56,142 @@ object BookList {
         SourceDebugLoggers.log(bookSource.bookSourceUrl, "≡获取成功:${analyzeUrl.url}")
         SourceDebugLoggers.log(bookSource.bookSourceUrl, body, state = 10, showTime = false)
         val analyzeRule = AnalyzeRuleFactories.create(ruleData, bookSource)
-        analyzeRule.setContent(body).setBaseUrl(baseUrl)
-        analyzeRule.setRedirectUrl(baseUrl)
-        analyzeRule.coroutineContext = currentCoroutineContext()
-        if (!isSearch) {
-            checkExploreJson(bookSource, currentCoroutineContext())
-        }
-        if (isSearch) bookSource.bookUrlPattern?.let {
-            currentCoroutineContext().ensureActive()
-            // 经 [RuleRegexes] 以模式串匹配 (带时间上限): 模式串来自书源, 原写法
-            // `matches(it.toRegex())` 每次调用都重新编译, 且在 native 端编译/匹配都会递归爆栈
-            val m = try {
-                RuleRegexes.get().matchesEntire(baseUrl, it, multiline = false, timeout = RULE_REGEX_TIMEOUT)
-            } catch (_: RegexTimeoutException) {
-                false
+        return try {
+            analyzeRule.setContent(body).setBaseUrl(baseUrl)
+            analyzeRule.setRedirectUrl(baseUrl)
+            analyzeRule.coroutineContext = currentCoroutineContext()
+            if (!isSearch) {
+                checkExploreJson(bookSource, currentCoroutineContext())
             }
-            if (m) {
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "≡链接为详情页")
+            if (isSearch) bookSource.bookUrlPattern?.let {
+                currentCoroutineContext().ensureActive()
+                // 经 [RuleRegexes] 以模式串匹配 (带时间上限): 模式串来自书源, 原写法
+                // `matches(it.toRegex())` 每次调用都重新编译, 且在 native 端编译/匹配都会递归爆栈
+                val m = try {
+                    RuleRegexes.get().matchesEntire(baseUrl, it, multiline = false, timeout = RULE_REGEX_TIMEOUT)
+                } catch (_: RegexTimeoutException) {
+                    false
+                }
+                if (m) {
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "≡链接为详情页")
+                    getInfoItem(
+                        bookSource,
+                        analyzeRule,
+                        analyzeUrl,
+                        body,
+                        baseUrl,
+                        ruleData.getVariable(),
+                        isRedirect,
+                        filter
+                    )?.let { searchBook ->
+                        searchBook.infoHtml = body
+                        bookList.add(searchBook)
+                    }
+                    return BookListPage(bookList, hasNextPage = false)
+                }
+            }
+            val collections: List<Any>
+            val bookListRule: BookListRule = when {
+                isSearch -> bookSource.searchRule
+                bookSource.exploreRule.bookList.isNullOrBlank() -> bookSource.searchRule
+                else -> bookSource.exploreRule
+            }
+            val (ruleList, reverse) = WebBookRuleUtils.parseRulePrefix(bookListRule.bookList)
+            SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取书籍列表")
+            collections = analyzeRule.getElements(ruleList)
+            currentCoroutineContext().ensureActive()
+            if (collections.isEmpty() && bookSource.bookUrlPattern.isNullOrEmpty()) {
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "└列表为空,按详情页解析")
                 getInfoItem(
-                    bookSource,
-                    analyzeRule,
-                    analyzeUrl,
-                    body,
-                    baseUrl,
-                    ruleData.getVariable(),
-                    isRedirect,
-                    filter
+                    bookSource, analyzeRule, analyzeUrl, body, baseUrl, ruleData.getVariable(),
+                    isRedirect, filter
                 )?.let { searchBook ->
                     searchBook.infoHtml = body
                     bookList.add(searchBook)
                 }
-                return BookListPage(bookList, hasNextPage = false)
-            }
-        }
-        val collections: List<Any>
-        val bookListRule: BookListRule = when {
-            isSearch -> bookSource.searchRule
-            bookSource.exploreRule.bookList.isNullOrBlank() -> bookSource.searchRule
-            else -> bookSource.exploreRule
-        }
-        val (ruleList, reverse) = WebBookRuleUtils.parseRulePrefix(bookListRule.bookList)
-        SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取书籍列表")
-        collections = analyzeRule.getElements(ruleList)
-        currentCoroutineContext().ensureActive()
-        if (collections.isEmpty() && bookSource.bookUrlPattern.isNullOrEmpty()) {
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "└列表为空,按详情页解析")
-            getInfoItem(
-                bookSource, analyzeRule, analyzeUrl, body, baseUrl, ruleData.getVariable(),
-                isRedirect, filter
-            )?.let { searchBook ->
-                searchBook.infoHtml = body
-                bookList.add(searchBook)
-            }
-        } else {
-            val ruleName = analyzeRule.splitSourceRule(bookListRule.name)
-            val ruleBookUrl = analyzeRule.splitSourceRule(bookListRule.bookUrl)
-            val ruleAuthor = analyzeRule.splitSourceRule(bookListRule.author)
-            val ruleCoverUrl = analyzeRule.splitSourceRule(bookListRule.coverUrl)
-            val ruleIntro = analyzeRule.splitSourceRule(bookListRule.intro)
-            val ruleKind = analyzeRule.splitSourceRule(bookListRule.kind)
-            val ruleLastChapter = analyzeRule.splitSourceRule(bookListRule.lastChapter)
-            val ruleWordCount = analyzeRule.splitSourceRule(bookListRule.wordCount)
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "└列表大小:${collections.size}")
-            for ((index, item) in collections.withIndex()) {
-                getSearchItem(
-                    bookSource, analyzeRule, item, baseUrl, ruleData.getVariable(),
-                    index == 0,
-                    filter,
-                    ruleName = ruleName,
-                    ruleBookUrl = ruleBookUrl,
-                    ruleAuthor = ruleAuthor,
-                    ruleCoverUrl = ruleCoverUrl,
-                    ruleIntro = ruleIntro,
-                    ruleKind = ruleKind,
-                    ruleLastChapter = ruleLastChapter,
-                    ruleWordCount = ruleWordCount
-                )?.let { searchBook ->
-                    if (baseUrl == searchBook.bookUrl) {
-                        searchBook.infoHtml = body
+            } else {
+                val ruleName = analyzeRule.splitSourceRule(bookListRule.name)
+                val ruleBookUrl = analyzeRule.splitSourceRule(bookListRule.bookUrl)
+                val ruleAuthor = analyzeRule.splitSourceRule(bookListRule.author)
+                val ruleCoverUrl = analyzeRule.splitSourceRule(bookListRule.coverUrl)
+                val ruleIntro = analyzeRule.splitSourceRule(bookListRule.intro)
+                val ruleKind = analyzeRule.splitSourceRule(bookListRule.kind)
+                val ruleLastChapter = analyzeRule.splitSourceRule(bookListRule.lastChapter)
+                val ruleWordCount = analyzeRule.splitSourceRule(bookListRule.wordCount)
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "└列表大小:${collections.size}")
+                for ((index, item) in collections.withIndex()) {
+                    getSearchItem(
+                        bookSource, analyzeRule, item, baseUrl, ruleData.getVariable(),
+                        index == 0,
+                        filter,
+                        ruleName = ruleName,
+                        ruleBookUrl = ruleBookUrl,
+                        ruleAuthor = ruleAuthor,
+                        ruleCoverUrl = ruleCoverUrl,
+                        ruleIntro = ruleIntro,
+                        ruleKind = ruleKind,
+                        ruleLastChapter = ruleLastChapter,
+                        ruleWordCount = ruleWordCount
+                    )?.let { searchBook ->
+                        if (baseUrl == searchBook.bookUrl) {
+                            searchBook.infoHtml = body
+                        }
+                        bookList.add(searchBook)
                     }
-                    bookList.add(searchBook)
+                    if (shouldBreak?.invoke(bookList.size) == true) {
+                        break
+                    }
                 }
-                if (shouldBreak?.invoke(bookList.size) == true) {
-                    break
+                // 去重按 bookUrl 判身份: SearchBook 已改结构相等, 而 time 是构造参数 (取当前毫秒),
+                // 用 LinkedHashSet 会导致去重几乎恒不命中, 下游 LazyColumn 的 bookUrl key 会重复
+                val deduped = bookList.distinctBy { it.bookUrl }
+                bookList.clear()
+                bookList.addAll(deduped)
+                if (reverse) {
+                    bookList.reverse()
                 }
             }
-            // 去重按 bookUrl 判身份: SearchBook 已改结构相等, 而 time 是构造参数 (取当前毫秒),
-            // 用 LinkedHashSet 会导致去重几乎恒不命中, 下游 LazyColumn 的 bookUrl key 会重复
-            val deduped = bookList.distinctBy { it.bookUrl }
-            bookList.clear()
-            bookList.addAll(deduped)
-            if (reverse) {
-                bookList.reverse()
+            SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇书籍总数:${bookList.size}")
+            val hasMoreRuleStr = bookListRule.hasMoreRule
+            val hasNextPage = if (hasMoreRuleStr.isNullOrBlank()) {
+                // 未配置：保守按"列表非空就当还有下一页"，与历史行为一致
+                bookList.isNotEmpty()
+            } else {
+                analyzeRule.setContent(body)
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌判断是否有下一页")
+                val raw = runCatching { analyzeRule.evalJS(hasMoreRuleStr, body) }.getOrNull()
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "└${raw ?: ""}")
+                WebBookRuleUtils.parseBoolean(raw)
             }
+            // 下一页地址规则 (对照原版订阅源列表的下一页规则): 从当前页响应里取链接,
+            // 取到则下一次翻页直接请求它; 未配置/取不到不影响 hasNextPage 与按页码翻页
+            val nextPageUrlRule = bookListRule.nextPageUrl
+            val nextPageUrl = if (nextPageUrlRule.isNullOrBlank()) {
+                null
+            } else {
+                analyzeRule.setContent(body)
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取下一页地址")
+                val raw = runCatching { analyzeRule.getString(nextPageUrlRule) }.getOrNull()
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "└$raw")
+                // 先在原字符串上挡掉空锚点/脚本链接 (各端地址拼接实现不同, 拼完再比会漏)
+                raw?.trim()
+                    ?.takeIf {
+                        it.isNotEmpty() &&
+                            !it.startsWith("#") &&
+                            !it.startsWith("javascript:", ignoreCase = true)
+                    }
+                    ?.let { NetworkUtils.getAbsoluteURL(baseUrl, it) }
+                    // 解析出的地址就是本页时视为没有下一页, 否则触底会反复请求同一页且列表不再增长
+                    ?.takeIf {
+                        it.isNotEmpty() &&
+                            it.trimEnd('#') != baseUrl.trimEnd('#') &&
+                            it != analyzeUrl.ruleUrl
+                    }
+            }
+            BookListPage(bookList, hasNextPage, nextPageUrl)
+        } finally {
+            analyzeRule.close()
         }
-        SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇书籍总数:${bookList.size}")
-        val hasMoreRuleStr = bookListRule.hasMoreRule
-        val hasNextPage = if (hasMoreRuleStr.isNullOrBlank()) {
-            // 未配置：保守按"列表非空就当还有下一页"，与历史行为一致
-            bookList.isNotEmpty()
-        } else {
-            analyzeRule.setContent(body)
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌判断是否有下一页")
-            val raw = runCatching { analyzeRule.evalJS(hasMoreRuleStr, body) }.getOrNull()
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "└${raw ?: ""}")
-            WebBookRuleUtils.parseBoolean(raw)
-        }
-        // 下一页地址规则 (对照原版订阅源列表的下一页规则): 从当前页响应里取链接,
-        // 取到则下一次翻页直接请求它; 未配置/取不到不影响 hasNextPage 与按页码翻页
-        val nextPageUrlRule = bookListRule.nextPageUrl
-        val nextPageUrl = if (nextPageUrlRule.isNullOrBlank()) {
-            null
-        } else {
-            analyzeRule.setContent(body)
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取下一页地址")
-            val raw = runCatching { analyzeRule.getString(nextPageUrlRule) }.getOrNull()
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "└$raw")
-            // 先在原字符串上挡掉空锚点/脚本链接 (各端地址拼接实现不同, 拼完再比会漏)
-            raw?.trim()
-                ?.takeIf {
-                    it.isNotEmpty() &&
-                        !it.startsWith("#") &&
-                        !it.startsWith("javascript:", ignoreCase = true)
-                }
-                ?.let { NetworkUtils.getAbsoluteURL(baseUrl, it) }
-                // 解析出的地址就是本页时视为没有下一页, 否则触底会反复请求同一页且列表不再增长
-                ?.takeIf {
-                    it.isNotEmpty() &&
-                        it.trimEnd('#') != baseUrl.trimEnd('#') &&
-                        it != analyzeUrl.ruleUrl
-                }
-        }
-        return BookListPage(bookList, hasNextPage, nextPageUrl)
     }
 
     @Throws(Exception::class)

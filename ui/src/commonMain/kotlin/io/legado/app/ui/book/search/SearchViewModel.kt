@@ -467,15 +467,21 @@ class SearchViewModel {
         }
 
         override fun onSearchFinish(request: SearchRequest, isEmpty: Boolean, hasMore: Boolean) {
+            var toastFilteredCount = 0
             withCurrentRound(request) {
                 _hasMore.value = hasMore
                 _isSearching.value = false
                 _searchFinishEmpty.tryEmit(isEmpty)
-                if (filteredCount > 0) {
-                    ignoreError {
-                        Toasters.get().toast(
-                            syncGetString("source_filter_rule_filtered_count", filteredCount)
-                        )
+                toastFilteredCount = filteredCount
+            }
+            if (toastFilteredCount > 0) {
+                scope.launch {
+                    if (currentRound.value === request) {
+                        ignoreError {
+                            Toasters.get().toast(
+                                syncGetString("source_filter_rule_filtered_count", toastFilteredCount)
+                            )
+                        }
                     }
                 }
             }
@@ -487,11 +493,13 @@ class SearchViewModel {
 
         override fun onSearchCancel(request: SearchRequest?, exception: Throwable?) {
             if (request == null) return
+            var shouldToast = false
             withCurrentRound(request) {
                 _isSearching.value = false
-                exception?.let {
-                    ignoreError { Toasters.get().toast(it.message ?: "") }
-                }
+                shouldToast = exception != null
+            }
+            if (shouldToast && exception != null) {
+                ignoreError { Toasters.get().toast(exception.message ?: "") }
             }
         }
 
@@ -509,20 +517,33 @@ class SearchViewModel {
         }
 
         override fun onSearchOptionsInvalidated(request: SearchRequest, sourceUrl: String) {
-            withCurrentRound(request) {
+            var isCurrent = false
+            withCurrentRound(request) { isCurrent = true }
+            if (isCurrent) {
                 ignoreError { Toasters.get().toast("参数选择已失效，请重新选择") }
             }
         }
 
         override fun onSearchOptionsRefreshed(request: SearchRequest, sourceUrl: String) {
-            withCurrentRound(request) {
+            var isCurrent = false
+            withCurrentRound(request) { isCurrent = true }
+            if (isCurrent) {
                 ignoreError { Toasters.get().toast("参数选择已失效，已按默认值刷新") }
             }
         }
 
         override fun onSearchSourceError(request: SearchRequest, sourceUrl: String, error: Throwable) {
+            var toastMessage: String? = null
             withCurrentRound(request) {
-                ignoreError { Toasters.get().toast(error.message ?: "书源搜索出错") }
+                val sourceName = _searchSources.value
+                    .firstOrNull { it.bookSourceUrl == sourceUrl }
+                    ?.bookSourceName
+                val label = if (!sourceName.isNullOrBlank()) sourceName else sourceUrl
+                val detail = error.message?.takeIf { it.isNotBlank() } ?: "书源搜索出错"
+                toastMessage = if (label.isNotBlank()) "$label: $detail" else detail
+            }
+            toastMessage?.let { message ->
+                ignoreError { Toasters.get().toast(message) }
             }
         }
 

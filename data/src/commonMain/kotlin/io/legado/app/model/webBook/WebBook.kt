@@ -490,8 +490,12 @@ object WebBook {
             setBaseUrl(bookChapter.getAbsoluteURL(book))
             coroutineContext = currentCoroutineContext()
         }
-        analyzeRule.setContent("")
-        val res = analyzeRule.evalJS(countRule)
+        val res = try {
+            analyzeRule.setContent("")
+            analyzeRule.evalJS(countRule)
+        } finally {
+            analyzeRule.close()
+        }
         BookReview.analyzeReviewCount(bookSource, res, currentCoroutineContext())
     }.onFailure {
         currentCoroutineContext().ensureActive()
@@ -522,7 +526,11 @@ object WebBook {
             coroutineContext = currentCoroutineContext()
             this.variables = variables
         }
-        analyzeRule.evalJS(rule, contentText)
+        try {
+            analyzeRule.evalJS(rule, contentText)
+        } finally {
+            analyzeRule.close()
+        }
     }.onFailure {
         currentCoroutineContext().ensureActive()
     }
@@ -556,9 +564,14 @@ object WebBook {
         return runCatching {
             val preUpdateJs = bookSource.tocRule.preUpdateJs
             if (!preUpdateJs.isNullOrBlank()) {
-                AnalyzeRuleFactories.create(book, bookSource, true).apply {
+                val analyzeRule = AnalyzeRuleFactories.create(book, bookSource, true).apply {
                     coroutineContext = currentCoroutineContext()
-                }.evalJS(preUpdateJs)
+                }
+                try {
+                    analyzeRule.evalJS(preUpdateJs)
+                } finally {
+                    analyzeRule.close()
+                }
             }
         }.onFailure {
             currentCoroutineContext().ensureActive()

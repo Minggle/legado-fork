@@ -8,14 +8,28 @@ package io.legado.app.utils
  * 并对含 timeout/connect 关键字的 IO 异常兜底。
  */
 actual fun isRetryableNetworkError(e: Throwable): Boolean {
-    val name = e::class.qualifiedName ?: e::class.simpleName ?: return false
-    if (name.endsWith("HttpRequestTimeoutException") ||
-        name.endsWith("ConnectTimeoutException") ||
-        name.endsWith("SocketTimeoutException") ||
-        name.endsWith("ConnectException")
-    ) {
-        return true
+    var cur: Throwable? = e
+    var depth = 0
+    while (cur != null && depth++ < 8) {
+        val name = cur::class.qualifiedName ?: cur::class.simpleName ?: ""
+        if (name.endsWith("HttpRequestTimeoutException") ||
+            name.endsWith("ConnectTimeoutException") ||
+            name.endsWith("SocketTimeoutException") ||
+            name.endsWith("TimeoutCancellationException") ||
+            name.endsWith("ConnectException")
+        ) {
+            return true
+        }
+        val message = cur.message?.lowercase()
+        if (message != null && (
+                message.contains("timeout") ||
+                    message.contains("timed out") ||
+                    message.contains("connection refused")
+                )
+        ) {
+            return true
+        }
+        cur = cur.cause
     }
-    val message = e.message?.lowercase() ?: return false
-    return message.contains("timeout") || message.contains("connection refused")
+    return false
 }

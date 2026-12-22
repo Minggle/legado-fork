@@ -8,6 +8,7 @@ import io.legado.app.utils.canonicalizeUri
 import io.legado.app.utils.Closeable
 import io.legado.app.utils.InputStream
 import io.legado.app.utils.requireHttpScheme
+import io.legado.app.utils.textCharsetCodec
 import io.legado.app.utils.toInputStream
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
@@ -49,9 +50,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import io.ktor.util.AttributeKey
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.IOException
 import kotlin.reflect.KClass
@@ -121,8 +125,9 @@ actual interface KmpInterceptorChain {
 actual class KmpHttpClient {
     var ktorClient: HttpClient? = null
         private set
-    private var readTimeoutMillis: Long = 0L
-    internal var callTimeoutMillis: Long = 0L
+    internal var readTimeoutMillis: Long = UNSET_TIMEOUT_MS
+        private set
+    internal var callTimeoutMillis: Long = UNSET_TIMEOUT_MS
     private var followRedirects: Boolean = true
     internal var proxyHost: String? = null
         private set
@@ -196,8 +201,8 @@ actual class KmpHttpClient {
  * 0 = 未显式配置 → 默认 15s; AnalyzeUrlCore 规则显式 timeout 时经 setter 覆盖优先。
  */
 actual class KmpHttpClientBuilder actual constructor() {
-    internal var readTimeoutMillis: Long = 0L
-    internal var callTimeoutMillis: Long = 0L
+    internal var readTimeoutMillis: Long = UNSET_TIMEOUT_MS
+    internal var callTimeoutMillis: Long = UNSET_TIMEOUT_MS
     internal var proxyHost: String? = null
     internal var proxyPort: Int = 0
     internal var proxyUsername: String? = null
@@ -237,99 +242,16 @@ actual class KmpHttpClientBuilder actual constructor() {
     }
 
     actual fun build(): KmpHttpClient {
-        // 与 Android HttpHelper 对齐: connect/read/write/call 默认均 15s; 0 = 未显式配置 → 默认 15s
-        // (AnalyzeUrlCore 规则显式 readTimeout/callTimeout 时经上面 setter 覆盖, 显式值优先)
+        // 与 Android HttpHelper 对齐: 未显式配置 (<0) 默认 15s; callTimeoutMillis == 0 表示显式不限
+        // (如 Jsoup.connect 清除共享 15s 上限), readTimeoutMillis <= 0 仍按默认 15s
         val effectiveReadTimeout =
             if (readTimeoutMillis > 0) readTimeoutMillis else DEFAULT_TIMEOUT_MS
         val effectiveCallTimeout =
-            if (callTimeoutMillis > 0) callTimeoutMillis else DEFAULT_TIMEOUT_MS
+            if (callTimeoutMillis >= 0) callTimeoutMillis else DEFAULT_TIMEOUT_MS
         val shouldFollow = followRedirects
-        val (client, proxyAuthHeader) = nativeKtorHttpClient(proxyHost, proxyPort, proxyUsername, proxyPassword) {
-            // 下载进度: BodyProgress 插件在响应通道上逐字节上报 (NativeKmpCall 经 onDownload 注册,
-            // 漫画页下载进度/转圈环心消费, 对照 desktop okhttp ProgressResponseBody 拦截器)
-            install(BodyProgress)
-            // 超时走 Ktor HttpTimeout 插件:
-            // - requestTimeoutMillis 对应 OkHttp callTimeout (整个请求周期上限: 发请求到收响应)
-            // - connectTimeoutMillis: Darwin 引擎不支持独立连接超时 (Ktor 官方 HttpTimeout
-            //   引擎限制表), 此赋值在 iOS 无效, 连接挂起由 requestTimeoutMillis 总超时兜底
-            // - socketTimeoutMillis 对应 OkHttp readTimeout (两次数据包之间最大间隔);
-            //   writeTimeout 不在此处单独配置
-            install(HttpTimeout) {
-                requestTimeoutMillis = effectiveCallTimeout
-                connectTimeoutMillis = DEFAULT_TIMEOUT_MS
-                socketTimeoutMillis = effectiveReadTimeout
-            }
-            followRedirects = shouldFollow
-            // 跳转循环/20 跳上限/取消全由库 HttpRedirect 驱动; checkHttpMethod=false 让
-            // 非 GET/HEAD 也可跟随, 方法改写由内层逐跳适配 (见下方 intercept), 不自写循环;
-            // shouldFollow=false 时 config 不自动安装也不手动安装 (OkHttp 语义, jsoup 按请求关闭)
-            if (shouldFollow) {
-                install(HttpRedirect) {
-                    checkHttpMethod = false
-                    // 对齐 OkHttp followSslRedirects=true 现有语义: 允许 https→http 跳转
-                    allowHttpsDowngrade = true
-                }
-            }
-        }
-        // Ktor 驱动跳转；此拦截器仅补齐方法转换、跨源头清理和每跳 Cookie 同步。
-        client.plugin(HttpSend).intercept { request ->
-            request.attributes.getOrNull(PrevHopAttributeKey)?.let { prev ->
-                if ((prev.status == 303 && request.method != HttpMethod.Head) ||
-                    ((prev.status == 301 || prev.status == 302) && request.method == HttpMethod.Post)
-                ) {
-                    request.method = HttpMethod.Get
-                    request.setBody(EmptyContent)
-                    request.headers.remove(HttpHeaders.ContentLength)
-                    request.headers.remove(HttpHeaders.ContentType)
-                    request.headers.remove(HttpHeaders.TransferEncoding)
-                }
-                if (prev.url.protocol != request.url.protocol ||
-                    prev.url.authority != request.url.authority
-                ) {
-                    request.headers.remove(HttpHeaders.Cookie)
-                    request.headers.remove(HttpHeaders.Authorization)
-                }
-            }
-            val enableCookieJar = request.attributes.getOrNull(CookieJarEnabledAttributeKey) == true
-            val callCookies = request.attributes.getOrNull(CallCookiesStorageAttributeKey)
-            if (enableCookieJar) {
-                // 按当前 hop URL 合业务 cookie (首发已合, 同 key merge 抵消)
-                CookieJarBridgeHolder.get()?.loadRequest(request.toKmpRequestSnapshot())
-                    ?.header(HttpHeaders.Cookie)?.let { cookie ->
-                        request.headers.remove(HttpHeaders.Cookie)
-                        request.headers.append(HttpHeaders.Cookie, cookie)
-                    }
-            } else if (callCookies != null) {
-                // 同 call 临时 cookie 按 hop URL 整头接管 (存储含播种的原值与各跳 Set-Cookie;
-                // renderClientCookies 在 3.3.3 为私有, 用其公开组成 renderCookieHeader)
-                val rendered = callCookies.get(request.url.build())
-                    .joinToString("; ", transform = ::renderCookieHeader)
-                request.headers.remove(HttpHeaders.Cookie)
-                if (rendered.isNotEmpty()) request.headers.append(HttpHeaders.Cookie, rendered)
-            }
-            val call = execute(request)
-            // 本次 status + 实际请求 URL 回写进同一 builder, 下次 takeFrom 复制即继承 (无全局状态)
-            request.attributes.put(PrevHopAttributeKey, PrevHop(call.response.status.value, call.request.url))
-            if (enableCookieJar) {
-                // 元数据无 body, 不为读中间体 (终跳体由发送链真实读)
-                CookieJarBridgeHolder.get()?.saveResponse(
-                    KmpResponse(
-                        code = call.response.status.value,
-                        message = call.response.status.description,
-                        headers = call.response.headers.entries().associate { it.key to it.value },
-                        body = null,
-                        contentType = call.response.headers[HttpHeaders.ContentType],
-                        request = request.toKmpRequestSnapshot(call.request.url.toString()),
-                    )
-                )
-            } else if (callCookies != null) {
-                // 本跳 Set-Cookie 存入同 call 临时存储 (标准 parseServerSetCookieHeader)
-                call.response.headers.getAll(HttpHeaders.SetCookie)?.forEach { setCookie ->
-                    callCookies.addCookie(call.request.url, parseServerSetCookieHeader(setCookie))
-                }
-            }
-            call
-        }
+        val (client, proxyAuthHeader) = getOrCreateKtorClient(
+            shouldFollow, proxyHost, proxyPort, proxyUsername, proxyPassword
+        )
         return KmpHttpClient(
             client,
             effectiveReadTimeout,
@@ -341,6 +263,171 @@ actual class KmpHttpClientBuilder actual constructor() {
             proxyAuthHeader,
             shouldFollow,
         )
+    }
+}
+
+private data class KtorClientPoolKey(
+    val followRedirects: Boolean,
+    val proxyHost: String?,
+    val proxyPort: Int,
+    val proxyUsername: String?,
+    val proxyPassword: String?,
+)
+
+private val ktorClientPool = HashMap<KtorClientPoolKey, Pair<HttpClient, String?>>()
+private val ktorClientPoolLock = SynchronizedObject()
+
+private fun getOrCreateKtorClient(
+    followRedirects: Boolean,
+    proxyHost: String?,
+    proxyPort: Int,
+    proxyUsername: String?,
+    proxyPassword: String?,
+): Pair<HttpClient, String?> {
+    val key = KtorClientPoolKey(followRedirects, proxyHost, proxyPort, proxyUsername, proxyPassword)
+    synchronized(ktorClientPoolLock) {
+        ktorClientPool[key]?.let { return it }
+    }
+    val created = buildPooledKtorClient(followRedirects, proxyHost, proxyPort, proxyUsername, proxyPassword)
+    synchronized(ktorClientPoolLock) {
+        ktorClientPool[key]?.let { existing ->
+            created.first.close()
+            return existing
+        }
+        ktorClientPool[key] = created
+    }
+    return created
+}
+
+private fun buildPooledKtorClient(
+    shouldFollow: Boolean,
+    proxyHost: String?,
+    proxyPort: Int,
+    proxyUsername: String?,
+    proxyPassword: String?,
+): Pair<HttpClient, String?> {
+    val (client, proxyAuthHeader) = nativeKtorHttpClient(proxyHost, proxyPort, proxyUsername, proxyPassword) {
+        // 下载进度: BodyProgress 插件在响应通道上逐字节上报 (NativeKmpCall 经 onDownload 注册,
+        // 漫画页下载进度/转圈环心消费, 对照 desktop okhttp ProgressResponseBody 拦截器)
+        install(BodyProgress)
+        // 超时走 Ktor HttpTimeout 插件; 单次请求的 requestTimeoutMillis / socketTimeoutMillis
+        // 在 NativeKmpCall.sendKmp 内按本次 KmpHttpClient 配置动态覆写, 故底层引擎可按代理+跳转复用
+        install(HttpTimeout) {
+            requestTimeoutMillis = DEFAULT_TIMEOUT_MS
+            connectTimeoutMillis = DEFAULT_TIMEOUT_MS
+            socketTimeoutMillis = DEFAULT_TIMEOUT_MS
+        }
+        followRedirects = shouldFollow
+        // 跳转循环/20 跳上限/取消全由库 HttpRedirect 驱动; checkHttpMethod=false 让
+        // 非 GET/HEAD 也可跟随, 方法改写由内层逐跳适配 (见下方 intercept);
+        // shouldFollow=false 时不安装也不手动接管 (OkHttp 语义, jsoup 按请求关闭)
+        if (shouldFollow) {
+            install(HttpRedirect) {
+                checkHttpMethod = false
+                // 对齐 OkHttp followSslRedirects=true 现有语义: 允许 https→http 跳转
+                allowHttpsDowngrade = true
+            }
+        }
+    }
+    // Ktor 驱动常规跳转；此拦截器补齐方法转换、跨源头清理、每跳 Cookie 同步，
+    // 并在 3xx Location 含非 ASCII/空格/裸 % 时规范化后接管后续跳转链。
+    client.plugin(HttpSend).intercept { request ->
+        prepareHop(request)
+        var currentReq = request
+        var call = execute(currentReq)
+        recordHopCookies(currentReq, call)
+        if (!shouldFollow) return@intercept call
+
+        var takenOver = false
+        while (call.response.status.value.isRedirectStatus()) {
+            val rawLocation = call.response.headers[HttpHeaders.Location] ?: break
+            val canonicalLocation = rawLocation.canonicalizeUri()
+            if (!takenOver && canonicalLocation == rawLocation) break
+            takenOver = true
+            val hops = currentReq.attributes.getOrNull(RedirectCountAttributeKey) ?: 0
+            if (hops >= MAX_REDIRECTS) {
+                throw okio.IOException("Too many redirects ($MAX_REDIRECTS)")
+            }
+            val targetUrl = canonicalizeRedirectLocation(call.request.url.toString(), rawLocation) ?: break
+            val prevHop = PrevHop(call.response.status.value, call.request.url)
+            val nextReq = HttpRequestBuilder().apply {
+                takeFrom(currentReq)
+                attributes.put(PrevHopAttributeKey, prevHop)
+                attributes.put(RedirectCountAttributeKey, hops + 1)
+                url(targetUrl)
+            }
+            prepareHop(nextReq)
+            currentReq = nextReq
+            call = execute(currentReq)
+            recordHopCookies(currentReq, call)
+        }
+        call
+    }
+    return client to proxyAuthHeader
+}
+
+private fun prepareHop(request: HttpRequestBuilder) {
+    request.attributes.getOrNull(PrevHopAttributeKey)?.let { prev ->
+        if ((prev.status == 303 && request.method != HttpMethod.Head) ||
+            ((prev.status == 301 || prev.status == 302) && request.method == HttpMethod.Post)
+        ) {
+            request.method = HttpMethod.Get
+            request.setBody(EmptyContent)
+            request.headers.remove(HttpHeaders.ContentLength)
+            request.headers.remove(HttpHeaders.ContentType)
+            request.headers.remove(HttpHeaders.TransferEncoding)
+        }
+        if (prev.url.protocol != request.url.protocol ||
+            prev.url.authority != request.url.authority
+        ) {
+            request.headers.remove(HttpHeaders.Cookie)
+            request.headers.remove(HttpHeaders.Authorization)
+        }
+    }
+    val enableCookieJar = request.attributes.getOrNull(CookieJarEnabledAttributeKey) == true
+    val callCookies = request.attributes.getOrNull(CallCookiesStorageAttributeKey)
+    if (enableCookieJar) {
+        // 按当前 hop URL 合业务 cookie (首发已合, 同 key merge 抵消)
+        CookieJarBridgeHolder.get()?.loadRequest(request.toKmpRequestSnapshot())
+            ?.header(HttpHeaders.Cookie)?.let { cookie ->
+                request.headers.remove(HttpHeaders.Cookie)
+                request.headers.append(HttpHeaders.Cookie, cookie)
+            }
+    } else if (callCookies != null) {
+        // 同 call 临时 cookie 按 hop URL 整头接管 (存储含播种的原值与各跳 Set-Cookie;
+        // renderClientCookies 在 3.3.3 为私有, 用其公开组成 renderCookieHeader)
+        val rendered = callCookies.get(request.url.build())
+            .joinToString("; ", transform = ::renderCookieHeader)
+        request.headers.remove(HttpHeaders.Cookie)
+        if (rendered.isNotEmpty()) request.headers.append(HttpHeaders.Cookie, rendered)
+    }
+}
+
+private suspend fun recordHopCookies(
+    request: HttpRequestBuilder,
+    call: io.ktor.client.call.HttpClientCall,
+) {
+    // 本次 status + 实际请求 URL 回写进同一 builder, 下次 takeFrom 复制即继承 (无全局状态)
+    request.attributes.put(PrevHopAttributeKey, PrevHop(call.response.status.value, call.request.url))
+    val enableCookieJar = request.attributes.getOrNull(CookieJarEnabledAttributeKey) == true
+    val callCookies = request.attributes.getOrNull(CallCookiesStorageAttributeKey)
+    if (enableCookieJar) {
+        // 元数据无 body, 不为读中间体 (终跳体由发送链真实读)
+        CookieJarBridgeHolder.get()?.saveResponse(
+            KmpResponse(
+                code = call.response.status.value,
+                message = call.response.status.description,
+                headers = call.response.headers.entries().associate { it.key to it.value },
+                body = null,
+                contentType = call.response.headers[HttpHeaders.ContentType],
+                request = request.toKmpRequestSnapshot(call.request.url.toString()),
+            )
+        )
+    } else if (callCookies != null) {
+        // 本跳 Set-Cookie 存入同 call 临时存储 (标准 parseServerSetCookieHeader)
+        call.response.headers.getAll(HttpHeaders.SetCookie)?.forEach { setCookie ->
+            callCookies.addCookie(call.request.url, parseServerSetCookieHeader(setCookie))
+        }
     }
 }
 
@@ -361,6 +448,7 @@ internal expect fun nativeKtorHttpClient(
 private class PrevHop(val status: Int, val url: Url)
 
 private val PrevHopAttributeKey = AttributeKey<PrevHop>("legadoPrevHop")
+private val RedirectCountAttributeKey = AttributeKey<Int>("legadoRedirectCount")
 private val CookieJarEnabledAttributeKey = AttributeKey<Boolean>("legadoEnableCookieJar")
 
 /** 未启用业务 CookieJar 时，只在本次请求的跳转之间保留 Cookie。 */
@@ -720,8 +808,14 @@ internal class NativeKmpCall(
                 val response = executeKtor()
                 responseCallback.onResponse(this@NativeKmpCall, response)
             } catch (e: Exception) {
-                // 转 okio.IOException (与 OkHttp Callback.onFailure 签名对齐)
-                val ioException = if (e is okio.IOException) e else okio.IOException(e.message, e)
+                // 转 okio.IOException (与 OkHttp Callback.onFailure 签名对齐), 保留 cause 链;
+                // TimeoutCancellationException 文案为 "Timed out ...", 补充 timeout 语义便于日志与识别
+                val ioException = when {
+                    e is okio.IOException -> e
+                    e is TimeoutCancellationException ->
+                        okio.IOException("timeout: ${e.message ?: "Request timeout"}", e)
+                    else -> okio.IOException(e.message, e)
+                }
                 responseCallback.onFailure(this@NativeKmpCall, ioException)
             }
         }
@@ -739,18 +833,23 @@ internal class NativeKmpCall(
      * 重发补回 CookieJar 标记后走同一 prepareForSend 合入新凭证 (标记不出网)。
      */
     private suspend fun executeKtor(): KmpResponse {
-        // 有效绝对截止 = min(每 call 截止, call 开始+client call timeout, call 开始+15 秒上限);
-        // 剩余 <=0 时 withTimeout 立即标准超时, 不给过期预算补正数
+        // 有效绝对截止: 仅当 perCallDeadline 或 client.callTimeoutMillis > 0 时启用总超时;
+        // 显式 callTimeout(0) 不限总超时 (对齐 OkHttp / Jsoup 语义)
         val callStart = TimeSource.Monotonic.markNow()
-        val configuredDeadline = callStart + if (client.callTimeoutMillis > 0) {
-            client.callTimeoutMillis.milliseconds
-        } else Duration.INFINITE
-        val deadline = perCallDeadline?.let { minOf(it, configuredDeadline) } ?: configuredDeadline
-        return withTimeout(deadline - TimeSource.Monotonic.markNow()) {
+        val existingPerCall = perCallDeadline
+        val deadline: TimeSource.Monotonic.ValueTimeMark? = when {
+            existingPerCall != null && client.callTimeoutMillis > 0L ->
+                minOf(existingPerCall, callStart + client.callTimeoutMillis.milliseconds)
+            existingPerCall != null -> existingPerCall
+            client.callTimeoutMillis > 0L -> callStart + client.callTimeoutMillis.milliseconds
+            else -> null
+        }
+        val challengeDeadline = deadline ?: (callStart + Duration.INFINITE)
+        val executeBlock: suspend () -> KmpResponse = {
             NativeChallenge.handle(
                 enableCookieJar = request.header(cookieJarHeader) != null,
                 proxied = client.proxyHost != null,
-                deadline = deadline,
+                deadline = challengeDeadline,
                 // 挑战求解元数据取自实际发生挑战的请求 (重定向后最终请求)
                 challengeRequest = { resp ->
                     NativeChallengeRequest(resp.request.url.toString(), resp.request.method, resp.request.headers.toMap())
@@ -761,6 +860,11 @@ internal class NativeKmpCall(
                     deadline,
                 )
             }
+        }
+        return if (deadline != null) {
+            withTimeout(deadline - TimeSource.Monotonic.markNow()) { executeBlock() }
+        } else {
+            executeBlock()
         }
     }
 
@@ -784,7 +888,7 @@ internal class NativeKmpCall(
      * 5. body 在 suspend 链真实读出 (取消/超时如实传播); cookie 由内层 HttpSend 每跳
      *    经 CookieJarBridge (业务) 或同 call 临时存储 (未启用) 回写, 不在此处重复写。
      */
-    private suspend fun sendKmp(kmpRequest: KmpRequest, deadline: TimeSource.Monotonic.ValueTimeMark): KmpResponse {
+    private suspend fun sendKmp(kmpRequest: KmpRequest, deadline: TimeSource.Monotonic.ValueTimeMark?): KmpResponse {
         val ktorClient = client.ktorClient
             ?: throw IllegalStateException("KmpHttpClient not initialized (use KmpHttpClientBuilder.build())")
         val enableCookieJar = kmpRequest.header(cookieJarHeader) != null
@@ -805,10 +909,14 @@ internal class NativeKmpCall(
                 }
             }
         }
-        // 发送/读体都在本 call 唯一窗口内: 剩余 <=0 时 withTimeout 立即标准超时, 不再发请求
-        val remainingMs = (deadline - TimeSource.Monotonic.markNow()).inWholeMilliseconds
-        return withTimeout(remainingMs) {
-            ktorRequest.timeout { requestTimeoutMillis = remainingMs }
+        // 发送/读体都在本 call 唯一窗口内: 显式不限时仅保留 readTimeout (socketTimeoutMillis)
+        val socketTimeoutMs = if (client.readTimeoutMillis > 0) client.readTimeoutMillis else DEFAULT_TIMEOUT_MS
+        val remainingMs = deadline?.let { (it - TimeSource.Monotonic.markNow()).inWholeMilliseconds }
+        val executeCall: suspend () -> KmpResponse = {
+            ktorRequest.timeout {
+                requestTimeoutMillis = remainingMs ?: Long.MAX_VALUE
+                socketTimeoutMillis = socketTimeoutMs
+            }
             // 字节级下载进度: Ktor onDownload (BodyProgress 插件) 按 url 广播到注册表
             // (漫画页 Image 的 DisposableEffect 监听转圈环心; 无监听者时仅遍历空表)
             ktorRequest.onDownload { bytesSentTotal, contentLength ->
@@ -820,6 +928,11 @@ internal class NativeKmpCall(
             val rawBody = httpResponse.bodyAsBytes()
             KmpResponse(httpResponse, prepared, finalUrl, rawBody)
         }
+        return if (remainingMs != null) {
+            withTimeout(remainingMs) { executeCall() }
+        } else {
+            executeCall()
+        }
     }
 
     /** retryOnConnectionFailure(true) 等价: 非超时类传输错误重试一次 (OkHttp 默认重试) */
@@ -829,6 +942,7 @@ internal class NativeKmpCall(
     ): HttpResponse {
         suspend fun send(): HttpResponse {
             ktorRequest.attributes.remove(PrevHopAttributeKey)
+            ktorRequest.attributes.remove(RedirectCountAttributeKey)
             return ktorClient.request(ktorRequest)
         }
         return try {
@@ -1069,8 +1183,16 @@ actual fun String.toKmpHttpUrl(): KmpHttpUrl = KmpHttpUrl(this)
 
 actual fun String.toKmpMediaType(): KmpMediaType = NativeKmpMediaType(this)
 
-actual fun String.toKmpRequestBody(contentType: KmpMediaType?): KmpRequestBody =
-    NativeKmpRequestBody(this.encodeToByteArray(), contentType)
+actual fun String.toKmpRequestBody(contentType: KmpMediaType?): KmpRequestBody {
+    val charset = contentType?.charsetName()
+    val bytes = if (!charset.isNullOrBlank()) {
+        runCatching { textCharsetCodec(charset).encode(this) }
+            .getOrElse { this.encodeToByteArray() }
+    } else {
+        this.encodeToByteArray()
+    }
+    return NativeKmpRequestBody(bytes, contentType)
+}
 
 actual fun ByteArray.toKmpRequestBody(contentType: KmpMediaType?): KmpRequestBody =
     NativeKmpRequestBody(this, contentType)
@@ -1102,7 +1224,7 @@ internal class NativeKmpMediaType(value: String) : KmpMediaType(value)
  * - headers 逐个加 (与 OkHttp Request.Builder.addHeader 行为一致)
  * - body 转为 [ByteArrayContent]
  */
-private fun KmpRequest.toKtorHttpRequestBuilder(): HttpRequestBuilder {
+internal fun KmpRequest.toKtorHttpRequestBuilder(): HttpRequestBuilder {
     return HttpRequestBuilder().apply {
         url(this@toKtorHttpRequestBuilder.urlStr)
         method = when (this@toKtorHttpRequestBuilder.method) {
@@ -1116,6 +1238,8 @@ private fun KmpRequest.toKtorHttpRequestBuilder(): HttpRequestBuilder {
             else -> HttpMethod(this@toKtorHttpRequestBuilder.method)
         }
         this@toKtorHttpRequestBuilder.headers.forEach { (name, value) ->
+            // 大小写不敏感跳过 Ktor 引擎控制的不安全头 (Transfer-Encoding / Upgrade), 避免抛 UnsafeHeaderException
+            if (HttpHeaders.isUnsafe(name)) return@forEach
             header(name, value)
         }
         this@toKtorHttpRequestBuilder.body?.let { rb ->
@@ -1178,6 +1302,96 @@ private fun decompressResponseBody(bytes: ByteArray, contentEncoding: String?): 
     }
 }
 
+private fun Int.isRedirectStatus(): Boolean =
+    this == 301 || this == 302 || this == 303 || this == 307 || this == 308
+
+/**
+ * 规范化 3xx 重定向 Location 为合法 http(s) URI (处理相对路径、非 ASCII、空格与裸 %).
+ * 返回 null 表示空串 / 非 http(s) 协议 / 无法解析。
+ */
+internal fun canonicalizeRedirectLocation(baseUrl: String, rawLocation: String): String? {
+    val canonical = rawLocation.canonicalizeUri()
+    if (canonical.isEmpty()) return null
+    val baseSchemeEnd = baseUrl.indexOf("://")
+    val baseScheme = if (baseSchemeEnd > 0) baseUrl.substring(0, baseSchemeEnd).lowercase() else "http"
+    val resolved = when {
+        canonical.startsWith("http://", ignoreCase = true) ||
+            canonical.startsWith("https://", ignoreCase = true) -> canonical
+        canonical.startsWith("//") -> "$baseScheme:$canonical"
+        hasExplicitScheme(canonical) -> return null
+        else -> resolveRelativeRedirect(baseUrl, canonical) ?: return null
+    }
+    return runCatching { resolved.canonicalizeUri().requireHttpScheme() }.getOrNull()
+}
+
+private fun hasExplicitScheme(url: String): Boolean {
+    if (url.isEmpty() || (url[0] !in 'A'..'Z' && url[0] !in 'a'..'z')) return false
+    for (i in 1 until url.length) {
+        when (url[i]) {
+            ':' -> return true
+            in 'A'..'Z', in 'a'..'z', in '0'..'9', '+', '-', '.' -> Unit
+            else -> return false
+        }
+    }
+    return false
+}
+
+private fun resolveRelativeRedirect(baseUrl: String, relative: String): String? {
+    val schemeEnd = baseUrl.indexOf("://")
+    if (schemeEnd <= 0) return null
+    val scheme = baseUrl.substring(0, schemeEnd).lowercase()
+    val afterScheme = baseUrl.substring(schemeEnd + 3)
+    val hostEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#'))
+    val authority = if (hostEnd < 0) afterScheme else afterScheme.substring(0, hostEnd)
+    if (authority.isEmpty()) return null
+    val baseFile = if (hostEnd < 0) "" else afterScheme.substring(hostEnd)
+    val basePath = baseFile.substringBefore('?').substringBefore('#')
+    return when {
+        relative.startsWith("/") -> "$scheme://$authority$relative"
+        relative.startsWith("?") -> {
+            val effectivePath = basePath.ifEmpty { "/" }
+            "$scheme://$authority$effectivePath$relative"
+        }
+        relative.startsWith("#") -> {
+            val baseNoFrag = baseFile.substringBefore('#')
+            "$scheme://$authority$baseNoFrag$relative"
+        }
+        else -> {
+            val pathSpec = relative.substringBefore('?').substringBefore('#')
+            val suffix = relative.substring(pathSpec.length)
+            val ind = basePath.lastIndexOf('/')
+            val baseDir = if (ind >= 0) basePath.substring(0, ind + 1) else "/"
+            val normalized = normalizeRedirectPath("$baseDir$pathSpec")
+            "$scheme://$authority$normalized$suffix"
+        }
+    }
+}
+
+/** RFC 3986 点段归一 (保留中间空段, 仅折叠 `.` 与 `..`)。 */
+private fun normalizeRedirectPath(path: String): String {
+    val input = if (path.startsWith("/")) path else "/$path"
+    val rawSegs = input.split('/')
+    val segments = ArrayList<String>(rawSegs.size)
+    val trailingSlash = input.endsWith("/") || input.endsWith("/.") || input.endsWith("/..")
+    for (idx in 1 until rawSegs.size) {
+        val seg = rawSegs[idx]
+        when {
+            seg == "." -> Unit
+            seg == ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
+            seg.isEmpty() && idx == rawSegs.lastIndex -> Unit
+            else -> segments.add(seg)
+        }
+    }
+    val joined = segments.joinToString("/")
+    return when {
+        joined.isEmpty() -> "/"
+        trailingSlash -> "/$joined/"
+        else -> "/$joined"
+    }
+}
+
 /** 默认超时 (对齐 Android HttpHelper: connect/read/write/call 均 15s) */
 private const val DEFAULT_TIMEOUT_MS = 15_000L
+private const val UNSET_TIMEOUT_MS = -1L
+private const val MAX_REDIRECTS = 20
 // endregion

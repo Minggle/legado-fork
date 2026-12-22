@@ -51,10 +51,8 @@ actual class JsURL actual constructor(url: String, baseUrl: String?) {
         // 找 host 结束位置
         val hostEnd = indexOfAny(afterScheme, charArrayOf('/', '?', '#'))
         val authority = if (hostEnd < 0) afterScheme else afterScheme.substring(0, hostEnd)
-        // 分离 host 和 port
-        val colonIdx = authority.indexOf(':')
-        val hostOnly = if (colonIdx < 0) authority else authority.substring(0, colonIdx)
-        val portStr = if (colonIdx < 0) null else authority.substring(colonIdx + 1)
+        // 分离 userinfo、host 和 port (兼容 user:pass@host 与 IPv6 [...])
+        val (hostOnly, portStr) = splitAuthority(authority)
         val port = portStr?.toIntOrNull() ?: -1
         val origin = if (port > 0) "$scheme://$hostOnly:$port" else "$scheme://$hostOnly"
         // 路径和查询
@@ -74,6 +72,29 @@ actual class JsURL actual constructor(url: String, baseUrl: String?) {
             else -> afterAuthority.substring(queryStart + 1, fragStart)
         }
         return Parsed(hostOnly, origin, pathname, query)
+    }
+
+    private fun splitAuthority(authority: String): Pair<String, String?> {
+        val atIdx = authority.lastIndexOf('@')
+        val hostPort = if (atIdx < 0) authority else authority.substring(atIdx + 1)
+        if (hostPort.startsWith("[")) {
+            val closeBracket = hostPort.indexOf(']')
+            if (closeBracket >= 0) {
+                val host = hostPort.substring(0, closeBracket + 1)
+                val tail = hostPort.substring(closeBracket + 1)
+                val port = if (tail.startsWith(":")) tail.substring(1).ifEmpty { null } else null
+                return host to port
+            }
+            return hostPort to null
+        }
+        val colonIdx = hostPort.lastIndexOf(':')
+        if (colonIdx < 0) return hostPort to null
+        val maybePort = hostPort.substring(colonIdx + 1)
+        return if (maybePort.isEmpty() || maybePort.all { it in '0'..'9' }) {
+            hostPort.substring(0, colonIdx) to maybePort.ifEmpty { null }
+        } else {
+            hostPort to null
+        }
     }
 
     private fun parseQuery(query: String): Map<String, String> {
@@ -96,154 +117,169 @@ actual class JsURL actual constructor(url: String, baseUrl: String?) {
      * - 普通相对路径: 基目录拼接 + 点段归一化 (仅相对路径做, 规则与 JDK 完全一致:
      *   "./" 删除、"/../" 回退上一段但保留越界的 ".."、尾部 "/.." "/." 处理)
      */
-    private fun resolveRelative(baseUrl: String, relative: String): String {
-        if (relative.startsWith("http://", true) || relative.startsWith("https://", true)) {
-            return relative
-        }
-        val baseScheme = baseUrl.substringBefore("://", "")
-        if (baseScheme.isEmpty()) return relative
-        val baseAfterScheme = baseUrl.substringAfter("://", "")
-        val baseHostEnd = indexOfAny(baseAfterScheme, charArrayOf('/', '?', '#'))
-        val baseAuthority = if (baseHostEnd < 0) baseAfterScheme else baseAfterScheme.substring(0, baseHostEnd)
-        // 基 URL 的路径部分 (不含 query/fragment)
-        val baseFile = if (baseHostEnd < 0) "" else baseAfterScheme.substring(baseHostEnd)
-        val basePath = baseFile.substringBefore('?').substringBefore('#')
-        return when {
-            relative.startsWith("//") -> "$baseScheme:$relative"
-            relative.startsWith("/") -> "$baseScheme://$baseAuthority$relative"
-            relative.startsWith("?") -> {
-                // JDK queryOnly: 基路径取到最后一个 '/' 并保留尾部 '/'
-                val ind = basePath.lastIndexOf('/')
-                val dir = if (ind < 0) "/" else basePath.substring(0, ind) + "/"
-                "$baseScheme://$baseAuthority$dir$relative"
-            }
+    private fun resolveRelative(baseUrl: String, relative: String): String =
+        resolveRelativeUrl(baseUrl, relative)
+}
 
-            relative.startsWith("#") -> "$baseScheme://$baseAuthority$basePath$relative"
-            relative.isEmpty() -> baseUrl
+/**
+ * 相对 URL 解析 (供 [JsURL] 与 [NetworkUtils.getAbsoluteURL] 共用),
+ * 语义逐条对齐 java.net.URL(context, spec) (JDK URLStreamHandler.parseURL):
+ * - 绝对 (http/https) / 协议相对 (//host) / 根相对 (/path, 不做点段归一化)
+ * - 查询相对 (?q) / 片段相对 (#f, 保留基路径与查询) / 空串 (沿用基 URL)
+ * - 普通相对路径: 无尾斜杠基址补单 `/` (不拼 `//`), 基路径非空时做 `./` 与 `../` 点段归一化
+ */
+internal fun resolveRelativeUrl(baseUrl: String, relative: String): String {
+    if (relative.startsWith("http://", true) || relative.startsWith("https://", true)) {
+        return relative
+    }
+    val baseSchemeEnd = baseUrl.indexOf("://")
+    if (baseSchemeEnd <= 0) return relative
+    val baseScheme = baseUrl.substring(0, baseSchemeEnd).lowercase()
+    val baseAfterScheme = baseUrl.substring(baseSchemeEnd + 3)
+    val baseHostEnd = indexOfAnyChar(baseAfterScheme, charArrayOf('/', '?', '#'))
+    val baseAuthority = if (baseHostEnd < 0) baseAfterScheme else baseAfterScheme.substring(0, baseHostEnd)
+    // 基 URL 的路径部分 (不含 query/fragment)
+    val baseFile = if (baseHostEnd < 0) "" else baseAfterScheme.substring(baseHostEnd)
+    val basePath = baseFile.substringBefore('?').substringBefore('#')
+    return when {
+        relative.startsWith("//") -> "$baseScheme:$relative"
+        relative.startsWith("/") -> "$baseScheme://$baseAuthority$relative"
+        relative.startsWith("?") -> {
+            // JDK queryOnly: 基路径取到最后一个 '/' 并保留尾部 '/' (无路径时单 '/')
+            val ind = basePath.lastIndexOf('/')
+            val dir = if (ind < 0) "/" else basePath.substring(0, ind) + "/"
+            "$baseScheme://$baseAuthority$dir$relative"
+        }
+
+        relative.startsWith("#") -> {
+            val baseNoFrag = baseFile.substringBefore('#')
+            "$baseScheme://$baseAuthority$baseNoFrag$relative"
+        }
+
+        relative.isEmpty() -> baseUrl
+        else -> {
+            // 普通相对路径: 基目录 + spec 路径 (spec 的 query/fragment 拆出保留), 再做点段归一化
+            val pathSpec = relative.substringBefore('?').substringBefore('#')
+            val suffix = relative.substring(pathSpec.length)
+            val ind = basePath.lastIndexOf('/')
+            // JDK: 仅基路径非空时 (isRelPath) 做点段归一化; 基路径为空时补单 '/' 原样拼接
+            val baseDir = if (ind >= 0) basePath.substring(
+                0,
+                ind + 1
+            ) else if (baseAuthority.isNotEmpty()) "/" else ""
+            val joined = "$baseDir$pathSpec"
+            val path = if (basePath.isNotEmpty()) normalizeRelativePath(joined) else joined
+            "$baseScheme://$baseAuthority$path$suffix"
+        }
+    }
+}
+
+/**
+ * 相对路径点段归一化, 逐条镜像 JDK URLStreamHandler.parseURL 的 isRelPath 分支:
+ * 1. 删除所有 "/./"
+ * 2. 删除可回退的 "/../" (前一段自身是 ".." 时保留, 越界的 ".." 不删除)
+ * 3. 尾部 "/.." 回退 (无法回退时保留)
+ * 4. 开头 "./" / 尾部 "/." 删除
+ */
+private fun normalizeRelativePath(path: String): String {
+    var p = path
+    // 1. Remove embedded /./
+    var i = p.indexOf("/./")
+    while (i >= 0) {
+        p = p.substring(0, i) + p.substring(i + 2)
+        i = p.indexOf("/./")
+    }
+    // 2. Remove embedded /../ if possible
+    i = 0
+    while (i >= 0) {
+        i = p.indexOf("/../", i)
+        if (i < 0) break
+        val prev = if (i > 0) p.lastIndexOf('/', i - 1) else -1
+        if (prev >= 0 && !p.startsWith("/../", prev)) {
+            p = p.substring(0, prev) + p.substring(i + 3)
+            i = 0
+        } else {
+            i += 3
+        }
+    }
+    // 3. Remove trailing /.. if possible
+    while (p.endsWith("/..")) {
+        val j = p.indexOf("/..")
+        val prev = p.lastIndexOf('/', j - 1)
+        if (prev >= 0) {
+            p = p.substring(0, prev + 1)
+        } else {
+            break
+        }
+    }
+    // 4. Remove starting ./
+    if (p.startsWith("./") && p.length > 2) {
+        p = p.substring(2)
+    }
+    // 5. Remove trailing /.
+    if (p.endsWith("/.")) {
+        p = p.substring(0, p.length - 1)
+    }
+    return p
+}
+
+private fun indexOfAnyChar(s: String, chars: CharArray): Int {
+    var min = -1
+    for (c in chars) {
+        val idx = s.indexOf(c)
+        if (idx >= 0 && (min < 0 || idx < min)) min = idx
+    }
+    return min
+}
+
+/** 纯 Kotlin URL 解码: %XX → 字节, '+' → ' ' (form 模式)。 */
+private fun urlDecode(s: String): String {
+    val bytes = ArrayList<Byte>(s.length)
+    var i = 0
+    while (i < s.length) {
+        val c = s[i]
+        when {
+            c == '+' -> {
+                bytes.add(' '.code.toByte())
+                i++
+            }
+            c == '%' && i + 2 < s.length -> {
+                val h = hexVal(s[i + 1])
+                val l = hexVal(s[i + 2])
+                if (h >= 0 && l >= 0) {
+                    bytes.add(((h shl 4) or l).toByte())
+                    i += 3
+                } else {
+                    bytes.add(c.code.toByte())
+                    i++
+                }
+            }
             else -> {
-                // 普通相对路径: 基目录 + spec 路径 (spec 的 query/fragment 拆出保留), 再做点段归一化
-                val pathSpec = relative.substringBefore('?').substringBefore('#')
-                val suffix = relative.substring(pathSpec.length)
-                val ind = basePath.lastIndexOf('/')
-                // JDK: 仅基路径非空时 (isRelPath) 做点段归一化; 基路径为空时原样拼接不归一化
-                val baseDir = if (ind >= 0) basePath.substring(
-                    0,
-                    ind + 1
-                ) else if (baseAuthority.isNotEmpty()) "/" else ""
-                val joined = "$baseDir$pathSpec"
-                val path = if (basePath.isNotEmpty()) normalizeRelativePath(joined) else joined
-                "$baseScheme://$baseAuthority$path$suffix"
-            }
-        }
-    }
-
-    /**
-     * 相对路径点段归一化, 逐条镜像 JDK URLStreamHandler.parseURL 的 isRelPath 分支:
-     * 1. 删除所有 "/./"
-     * 2. 删除可回退的 "/../" (前一段自身是 ".." 时保留, 越界的 ".." 不删除)
-     * 3. 尾部 "/.." 回退 (无法回退时保留)
-     * 4. 开头 "./" / 尾部 "/." 删除
-     */
-    private fun normalizeRelativePath(path: String): String {
-        var p = path
-        // 1. Remove embedded /./
-        var i = p.indexOf("/./")
-        while (i >= 0) {
-            p = p.substring(0, i) + p.substring(i + 2)
-            i = p.indexOf("/./")
-        }
-        // 2. Remove embedded /../ if possible
-        i = 0
-        while (i >= 0) {
-            i = p.indexOf("/../", i)
-            if (i < 0) break
-            val prev = if (i > 0) p.lastIndexOf('/', i - 1) else -1
-            if (prev >= 0 && p.indexOf("/../", prev) != 0) {
-                p = p.substring(0, prev) + p.substring(i + 3)
-                i = 0
-            } else {
-                i += 3
-            }
-        }
-        // 3. Remove trailing /.. if possible
-        while (p.endsWith("/..")) {
-            val j = p.indexOf("/..")
-            val prev = p.lastIndexOf('/', j - 1)
-            if (prev >= 0) {
-                p = p.substring(0, prev + 1)
-            } else {
-                break
-            }
-        }
-        // 4. Remove starting ./
-        if (p.startsWith("./") && p.length > 2) {
-            p = p.substring(2)
-        }
-        // 5. Remove trailing /.
-        if (p.endsWith("/.")) {
-            p = p.substring(0, p.length - 1)
-        }
-        return p
-    }
-
-    private fun indexOfAny(s: String, chars: CharArray): Int {
-        var min = -1
-        for (c in chars) {
-            val idx = s.indexOf(c)
-            if (idx >= 0 && (min < 0 || idx < min)) min = idx
-        }
-        return min
-    }
-
-    /** 纯 Kotlin URL 解码: %XX → 字节, '+' → ' ' (form 模式)。 */
-    private fun urlDecode(s: String): String {
-        val bytes = ArrayList<Byte>(s.length)
-        var i = 0
-        while (i < s.length) {
-            val c = s[i]
-            when {
-                c == '+' -> {
-                    bytes.add(' '.code.toByte())
-                    i++
-                }
-                c == '%' && i + 2 < s.length -> {
-                    val h = hexVal(s[i + 1])
-                    val l = hexVal(s[i + 2])
-                    if (h >= 0 && l >= 0) {
-                        bytes.add(((h shl 4) or l).toByte())
-                        i += 3
-                    } else {
-                        bytes.add(c.code.toByte())
-                        i++
+                // UTF-8 编码当前 char (含多字节)
+                val cp = c.code
+                when {
+                    cp < 0x80 -> bytes.add(cp.toByte())
+                    cp < 0x800 -> {
+                        bytes.add((0xC0 or (cp ushr 6)).toByte())
+                        bytes.add((0x80 or (cp and 0x3F)).toByte())
+                    }
+                    else -> {
+                        // 简化处理: BMP 范围内 3 字节
+                        bytes.add((0xE0 or (cp ushr 12)).toByte())
+                        bytes.add((0x80 or ((cp ushr 6) and 0x3F)).toByte())
+                        bytes.add((0x80 or (cp and 0x3F)).toByte())
                     }
                 }
-                else -> {
-                    // UTF-8 编码当前 char (含多字节)
-                    val cp = c.code
-                    when {
-                        cp < 0x80 -> bytes.add(cp.toByte())
-                        cp < 0x800 -> {
-                            bytes.add((0xC0 or (cp ushr 6)).toByte())
-                            bytes.add((0x80 or (cp and 0x3F)).toByte())
-                        }
-                        else -> {
-                            // 简化处理: BMP 范围内 3 字节
-                            bytes.add((0xE0 or (cp ushr 12)).toByte())
-                            bytes.add((0x80 or ((cp ushr 6) and 0x3F)).toByte())
-                            bytes.add((0x80 or (cp and 0x3F)).toByte())
-                        }
-                    }
-                    i++
-                }
+                i++
             }
         }
-        return bytes.toByteArray().decodeToString()
     }
+    return bytes.toByteArray().decodeToString()
+}
 
-    private fun hexVal(c: Char): Int = when (c) {
-        in '0'..'9' -> c - '0'
-        in 'a'..'f' -> c - 'a' + 10
-        in 'A'..'F' -> c - 'A' + 10
-        else -> -1
-    }
+private fun hexVal(c: Char): Int = when (c) {
+    in '0'..'9' -> c - '0'
+    in 'a'..'f' -> c - 'a' + 10
+    in 'A'..'F' -> c - 'A' + 10
+    else -> -1
 }

@@ -7,6 +7,7 @@ import io.ktor.client.HttpClientConfig
 import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.darwin.Darwin
 import io.ktor.client.engine.http
+import platform.Foundation.NSURLRequestReloadIgnoringLocalCacheData
 import kotlin.io.encoding.Base64
 
 /**
@@ -31,7 +32,20 @@ internal actual fun nativeKtorHttpClient(
 ): Pair<HttpClient, String?> {
     val client = HttpClient(Darwin) {
         clientConfig()
-        proxyHost?.let { engine { proxy = ProxyBuilder.http("http://$it:$proxyPort") } }
+        engine {
+            // 禁用系统共享 Cookie 存储与 URLCache, 保证仅走 SharedCookieStore / callCookies,
+            // 避免未启用 CookieJar 的请求泄露 Cookie 或残留已清除的 cf_clearance
+            configureSession {
+                setHTTPShouldSetCookies(false)
+                setHTTPCookieStorage(null)
+                setURLCache(null)
+                setRequestCachePolicy(NSURLRequestReloadIgnoringLocalCacheData)
+            }
+            configureRequest {
+                setHTTPShouldHandleCookies(false)
+            }
+            proxyHost?.let { proxy = ProxyBuilder.http("http://$it:$proxyPort") }
+        }
     }
     val proxyAuthHeader = if (!proxyUsername.isNullOrEmpty() && !proxyPassword.isNullOrEmpty()) {
         "Basic " + Base64.encode("$proxyUsername:$proxyPassword".encodeToByteArray())

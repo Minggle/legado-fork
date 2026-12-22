@@ -83,18 +83,19 @@ actual object NetworkUtils {
     actual fun getAbsoluteURL(baseURL: String?, relativePath: String): String {
         if (baseURL.isNullOrEmpty() || baseURL.isDataUrl()) return relativePath.trim()
         val base = baseURL.substringBefore(",")
-        val absoluteUrl = try {
-            JsURL(base).let { "${it.origin}${it.pathname}" }
+        val parsed = try {
+            JsURL(base)
         } catch (e: Exception) {
             return relativePath.trim()
         }
-        return getAbsoluteURLFromBase(absoluteUrl, relativePath)
+        if (base.indexOf("://") <= 0 || parsed.host.isEmpty()) return relativePath.trim()
+        return getAbsoluteURLFromBase(base, relativePath)
     }
 
     /**
      * URL 重载: 不经 String 门面 (避免 substringBefore(",") 截断含逗号的 URL)。
-     * baseURL.toString() 已是完整 URL 文本, 直接走 [getAbsoluteURLFromBase] 手工拼接
-     * (内部自处理 query/# 与相对路径, 与原 JDK URL(base, relative) 语义对齐)。
+     * baseURL.toString() 已是完整 URL 文本, 直接走 [getAbsoluteURLFromBase] 委托
+     * [resolveRelativeUrl] (语义对齐 JDK URL(base, relative))。
      */
     actual fun getAbsoluteURL(baseURL: URL?, relativePath: String): String {
         if (baseURL == null) return relativePath.trim()
@@ -106,22 +107,7 @@ actual object NetworkUtils {
         if (relativePathTrim.isAbsUrl()) return relativePathTrim
         if (relativePathTrim.isDataUrl()) return relativePathTrim
         if (relativePathTrim.startsWith("javascript")) return ""
-        // 解析 baseURL 提取 scheme/host/path
-        val schemeEnd = baseURL.indexOf("://")
-        if (schemeEnd < 0) return relativePathTrim
-        val scheme = baseURL.substring(0, schemeEnd)
-        val afterScheme = baseURL.substring(schemeEnd + 3)
-        val hostEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#'))
-        val authority = if (hostEnd < 0) afterScheme else afterScheme.substring(0, hostEnd)
-        val basePath = if (hostEnd < 0) "" else afterScheme.substring(hostEnd).substringBefore('?').substringBefore('#')
-        return when {
-            relativePathTrim.startsWith("//") -> "$scheme:$relativePathTrim"
-            relativePathTrim.startsWith("/") -> "$scheme://$authority$relativePathTrim"
-            else -> {
-                val baseDir = basePath.substringBeforeLast('/', "/")
-                "$scheme://$authority$baseDir/$relativePathTrim"
-            }
-        }
+        return resolveRelativeUrl(baseURL, relativePathTrim)
     }
 
     actual fun getBaseUrl(url: String?): String? {

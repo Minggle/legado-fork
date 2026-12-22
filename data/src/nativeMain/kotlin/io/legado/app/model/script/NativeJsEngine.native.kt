@@ -8,10 +8,17 @@ import com.script.jsdispatch.JsValueConverters
 import io.legado.app.data.entities.BookChapterLike
 import io.legado.app.data.entities.BookLike
 import io.legado.app.help.JsExtensionsCommon
+import io.legado.app.help.crypto.AsymmetricCrypto
+import io.legado.app.help.crypto.Sign
+import io.legado.app.help.crypto.SymmetricCrypto
+import io.legado.app.help.http.StrResponse
 import io.legado.app.help.image.ImageOps
 import io.legado.app.help.image.ImageRef
 import io.legado.app.help.source.SourceCacheProvider
 import io.legado.app.help.source.SourceNetworkProvider
+import io.legado.app.model.analyzeRule.QueryTTF
+import io.legado.app.utils.JsURL
+import org.jsoup.Connection
 import io.legado.app.napi.quickjs.JSContext
 import io.legado.app.napi.quickjs.JSPropertyEnum
 import io.legado.app.napi.quickjs.JSRuntime
@@ -55,6 +62,7 @@ import io.legado.app.napi.quickjs.JS_ToBool
 import io.legado.app.napi.quickjs.JS_ToInt32
 import io.legado.app.napi.quickjs.qjs_AtomToCString
 import io.legado.app.napi.quickjs.qjs_EvalFlagCompileOnly
+import io.legado.app.napi.quickjs.qjs_ExecutePendingJob
 import io.legado.app.napi.quickjs.qjs_FreeBytecodeBuf
 import io.legado.app.napi.quickjs.qjs_ReadBytecode
 import io.legado.app.napi.quickjs.qjs_WriteBytecode
@@ -200,6 +208,9 @@ object NativeJsEngine : JsEngine {
 
     /** JS 递归深度上限, 对齐 QuickJsContext.MAX_RECURSION。 */
     private const val MAX_RECURSION = 10
+
+    /** 单次顶层求值最多泵送的微任务数 (防 Promise 死循环挂死线程)。 */
+    private const val MAX_PENDING_JOBS = 10_000
 
     /** 编译用临时 ctx 单例 (进程级, 永不释放 — 对齐 JVM QuickJsEngine.compilerCtx 生命周期)。 */
     private val compilerLock = SynchronizedObject()
@@ -412,6 +423,7 @@ object NativeJsEngine : JsEngine {
         val nativeCtx = nativeScope.ctx!!
         // 同步 dangerousApi (native 上语义为 no-op, 保留字段对齐)
         nativeScope.dangerousApi = bindings.dangerousApi
+        updateStackTopIfTopLevel(nativeScope, nativeCtx)
         val prevScope = threadLocalScope
         threadLocalScope = nativeScope
         val prevCoroutineContext = nativeScope.coroutineContext
@@ -487,6 +499,7 @@ object NativeJsEngine : JsEngine {
                                     JS_FreeValue(ctx, exc)
                                 }
                             }
+                            if (isTopLevelEval()) pumpPendingJobs(ctx)
                             return fromJsValue(ctx, result)
                         } finally {
                             JS_FreeValue(ctx, result)
@@ -571,6 +584,7 @@ object NativeJsEngine : JsEngine {
         val prevScope = threadLocalScope
         threadLocalScope = nativeScope
         val ctx = nativeScope.ctx!!
+        updateStackTopIfTopLevel(nativeScope, ctx)
         try {
             val global = JS_GetGlobalObject(ctx)
             try {
@@ -604,6 +618,8 @@ object NativeJsEngine : JsEngine {
         if (keys.isEmpty()) return
         val validKeys = keys.filter { isValidVarName(it) }
         if (validKeys.isEmpty()) return
+        val ctx = nativeScope.ctx!!
+        updateStackTopIfTopLevel(nativeScope, ctx)
         // 拼接 delete 语句 (一次性 JS_Eval, 避免逐 key 等价往返)
         val js = buildString(validKeys.sumOf { it.length + 24 }) {
             validKeys.forEach { key ->
@@ -612,7 +628,7 @@ object NativeJsEngine : JsEngine {
                 append("]}catch(e){};")
             }
         }
-        evalInternal(nativeScope.ctx!!, js, "<cleanupBindings>", checkException = false)
+        evalInternal(ctx, js, "<cleanupBindings>", checkException = false)
     }
 
     // ============ 双判谓词 (native 端具体类型自报) ============
@@ -708,6 +724,7 @@ object NativeJsEngine : JsEngine {
                     }
                     return null
                 }
+                if (checkException && isTopLevelEval()) pumpPendingJobs(ctx)
                 return fromJsValue(ctx, result)
             } finally {
                 JS_FreeValue(ctx, result)
@@ -778,6 +795,7 @@ object NativeJsEngine : JsEngine {
                         JS_FreeValue(ctx, exc)
                     }
                 }
+                if (isTopLevelEval()) pumpPendingJobs(ctx)
                 return fromJsValue(ctx, result)
             } finally {
                 JS_FreeValue(ctx, result)
@@ -876,9 +894,6 @@ object NativeJsEngine : JsEngine {
      * 注意: 调用方负责 JS_FreeValue(input), 本函数不释放 input;
      * 但本函数内部创建的临时 JSValue (如 array 元素、object 属性值) 会即时 JS_FreeValue。
      */
-    private fun fromJsValue(ctx: CPointer<JSContext>, v: CValue<JSValue>): Any? =
-        fromJsValue(ctx, v, 0)
-
     /**
      * 带深度上限的 [fromJsValue]。
      *
@@ -887,7 +902,7 @@ object NativeJsEngine : JsEngine {
      * 超过 [MAX_JS_DEPTH] 层按"对象过深"报错, 不静默截断为 null —— 静默会变成"规则莫名取不到值",
      * 报错才能让书源作者看到真实原因。
      */
-    private fun fromJsValue(ctx: CPointer<JSContext>, v: CValue<JSValue>, depth: Int): Any? {
+    internal fun fromJsValue(ctx: CPointer<JSContext>, v: CValue<JSValue>, depth: Int = 0): Any? {
         if (depth > MAX_JS_DEPTH) {
             throw NativeScriptException(JS_DEPTH_ERROR_MESSAGE)
         }
@@ -1089,6 +1104,19 @@ object NativeJsEngine : JsEngine {
                     ?: return null  // 无 scope 上下文, 跳过 (非 injectBindings 调用路径)
                 NativeJsExtensionsBridge.createJsObject(ctx, converted, currentScope)
             }
+            is StrResponse,
+            is JsURL,
+            is QueryTTF,
+            is SymmetricCrypto,
+            is AsymmetricCrypto,
+            is Sign,
+            is Connection.Response -> {
+                // 桥接返回值/规则链中间对象 (loginCheckJs 的 StrResponse result 等):
+                // 复用 NativeJsExtensionsBridge 工厂表包装为 JS 对象, 避免跳过绑定导致 ReferenceError
+                val currentScope = threadLocalScope
+                    ?: return null
+                NativeJsExtensionsBridge.createJsObject(ctx, converted, currentScope)
+            }
             else -> null  // 真·未知类型跳过注入 (调用方 continue), 不注册 handle 不泄漏
         }
     }
@@ -1192,7 +1220,7 @@ object NativeJsEngine : JsEngine {
                 val byteOffset = jsPropNumber(ctx, v, "byteOffset")?.toInt() ?: 0
                 val byteLength = jsPropNumber(ctx, v, "byteLength")?.toInt()
                     ?: (totalSize - byteOffset).coerceAtLeast(0)
-                if (byteOffset < 0 || byteLength <= 0) return@memScoped null
+                if (byteOffset < 0 || byteLength < 0) return@memScoped null
                 val len = minOf(byteLength, (totalSize - byteOffset).coerceAtLeast(0))
                 val out = ByteArray(len)
                 if (len > 0) {
@@ -1348,6 +1376,46 @@ object NativeJsEngine : JsEngine {
     // ============ private helper: 通用工具 ============
 
     /**
+     * 仅在该 scope 从外部首次进入 (非递归重入) 时刷新 QuickJS 栈顶指针。
+     *
+     * 避免跨线程复用 scope (如 AnalyzeRuleCore.topScopeRef 经 Dispatchers.IO suspend 切线程)
+     * 时误报 "Maximum call stack size exceeded"; 递归重入时不刷新以免逐层下移 stack_limit。
+     */
+    private fun updateStackTopIfTopLevel(scope: NativeJsScope, ctx: CPointer<JSContext>) {
+        if (scope.recursiveCount == 0) {
+            JS_UpdateStackTop(JS_GetRuntime(ctx))
+        }
+    }
+
+    /** 当前线程是否处于顶层 JS 求值边界 (递归重入时不提前泵送外层微任务)。 */
+    private fun isTopLevelEval(): Boolean = (threadLocalScope?.recursiveCount ?: 0) <= 1
+
+    /**
+     * 泵送 QuickJS 微任务队列 (Promise.then / async-await 链)。
+     *
+     * 限制最大执行数防 Promise 死循环挂死线程; job 抛错时取出异常并抛 [NativeScriptException]
+     * (对齐 JVM/Android QuickJsAsync)。
+     */
+    private fun pumpPendingJobs(ctx: CPointer<JSContext>) {
+        val rt = JS_GetRuntime(ctx)
+        var executed = 0
+        while (executed < MAX_PENDING_JOBS) {
+            val ret = qjs_ExecutePendingJob(rt)
+            if (ret == 0) break
+            if (ret < 0) {
+                val exc = JS_GetException(ctx)
+                val msg = try {
+                    exceptionToString(ctx, exc)
+                } finally {
+                    JS_FreeValue(ctx, exc)
+                }
+                throw NativeScriptException(msg)
+            }
+            executed++
+        }
+    }
+
+    /**
      * 在指定 scope 上执行 block, 处理 ThreadLocal / 递归检查 / coroutineContext 同步。
      * 对应 quickjs/iOS/鸿蒙的 withEvalContext (公共模板)。
      */
@@ -1356,6 +1424,7 @@ object NativeJsEngine : JsEngine {
         coroutineContext: CoroutineContext?,
         crossinline block: () -> T
     ): T {
+        scope.ctx?.let { updateStackTopIfTopLevel(scope, it) }
         val prevScope = threadLocalScope
         threadLocalScope = scope
         val prevCoroutineContext = scope.coroutineContext

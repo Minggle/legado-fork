@@ -71,6 +71,8 @@ private data class SourcePageRequest(
     val replaceAllOptions: Boolean,
     /** 本次从第 1 页重新取数; 只有 fresh 才允许按本次有效默认继续。 */
     val allowFreshInvalidated: Boolean,
+    /** 单源搜索或显式单源重搜才上报错误日志与 UI 回调; 多源常规搜索静默跳过失败源。 */
+    val reportError: Boolean,
 )
 
 private sealed interface SourcePageOutcome {
@@ -84,9 +86,11 @@ private sealed interface SourcePageOutcome {
     ) : SourcePageOutcome
     data class Failed(
         val sourceUrl: String,
+        val sourceName: String,
         val round: SearchRequest,
         val generation: Int,
         val error: Throwable,
+        val reportError: Boolean,
         val job: Job? = null,
     ) : SourcePageOutcome
 }
@@ -378,7 +382,15 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 }
             } catch (e: TimeoutCancellationException) {
                 if (synchronized(stateLock) { isCurrentLocked(request) }) {
-                    SourcePageOutcome.Failed(url, request.round, request.generation, e, self)
+                    SourcePageOutcome.Failed(
+                        url,
+                        request.source.bookSourceName,
+                        request.round,
+                        request.generation,
+                        e,
+                        request.reportError,
+                        self,
+                    )
                 } else {
                     clearSourceTask(request, self)
                     SourcePageOutcome.Skipped
@@ -387,7 +399,15 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 throw e
             } catch (e: Throwable) {
                 if (synchronized(stateLock) { isCurrentLocked(request) }) {
-                    SourcePageOutcome.Failed(url, request.round, request.generation, e, self)
+                    SourcePageOutcome.Failed(
+                        url,
+                        request.source.bookSourceName,
+                        request.round,
+                        request.generation,
+                        e,
+                        request.reportError,
+                        self,
+                    )
                 } else {
                     clearSourceTask(request, self)
                     SourcePageOutcome.Skipped
@@ -404,20 +424,30 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                     handleInvalidated(outcome.sourceUrl, outcome.round, outcome.generation)
 
                 is SourcePageOutcome.Failed -> {
+                    var accepted = false
                     synchronized(stateLock) {
-                        if (!isCurrentSourceLocked(
+                        if (isCurrentSourceLocked(
                                 outcome.sourceUrl,
                                 outcome.round,
                                 outcome.generation,
                             )
                         ) {
-                            return@synchronized
+                            failedSources.add(outcome.sourceUrl)
+                            recomputeHasMoreLocked()
+                            callBack.onSearchHasMoreChanged(outcome.round, hasMore)
+                            accepted = true
                         }
-                        failedSources.add(outcome.sourceUrl)
-                        recomputeHasMoreLocked()
-                        AppLog.put("书源搜索出错: " + outcome.error.message, outcome.error)
+                    }
+                    if (accepted && outcome.reportError) {
+                        AppLog.put(
+                            formatSourceErrorLog(
+                                outcome.sourceName,
+                                outcome.sourceUrl,
+                                outcome.error,
+                            ),
+                            outcome.error,
+                        )
                         callBack.onSearchSourceError(outcome.round, outcome.sourceUrl, outcome.error)
-                        callBack.onSearchHasMoreChanged(outcome.round, hasMore)
                     }
                 }
 
@@ -457,7 +487,23 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
         }
     }
 
+    private fun formatSourceErrorLog(
+        sourceName: String,
+        sourceUrl: String,
+        error: Throwable,
+    ): String {
+        val detail = error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName ?: "未知错误"
+        val label = when {
+            sourceName.isNotBlank() && sourceUrl.isNotBlank() && sourceName != sourceUrl ->
+                "$sourceName($sourceUrl)"
+            sourceName.isNotBlank() -> sourceName
+            else -> sourceUrl
+        }
+        return if (label.isNotBlank()) "书源搜索出错[$label]: $detail" else "书源搜索出错: $detail"
+    }
+
     private suspend fun handleInvalidated(sourceUrl: String, round: SearchRequest, generation: Int) {
+        var invalidated = false
         synchronized(stateLock) {
             if (!isCurrentSourceLocked(sourceUrl, round, generation)) return
             searchGroupBooks.remove(sourceUrl)
@@ -468,6 +514,9 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
             callBack.onSearchSuccess(round, searchBooks)
             callBack.onSearchGroupsChanged(round, groupSnapshot())
             callBack.onSearchHasMoreChanged(round, hasMore)
+            invalidated = true
+        }
+        if (invalidated) {
             callBack.onSearchOptionsInvalidated(round, sourceUrl)
         }
     }
@@ -499,10 +548,9 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
         for (book in items) {
             book.releaseHtmlData()
         }
+        var refreshed = false
         synchronized(stateLock) {
-            if (!isCurrentSourceLocked(sourceUrl, result.round, result.generation)) {
-                null
-            } else {
+            if (isCurrentSourceLocked(sourceUrl, result.round, result.generation)) {
                 failedSources.remove(sourceUrl)
                 if (!result.page.hasNextPage) {
                     exhaustedSources.add(sourceUrl)
@@ -523,10 +571,11 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 callBack.onSearchSuccess(result.round, searchBooks)
                 callBack.onSearchGroupsChanged(result.round, groupSnapshot())
                 callBack.onSearchHasMoreChanged(result.round, hasMore)
-                if (result.freshInvalidated) {
-                    callBack.onSearchOptionsRefreshed(result.round, sourceUrl)
-                }
+                refreshed = result.freshInvalidated
             }
+        }
+        if (refreshed) {
+            callBack.onSearchOptionsRefreshed(result.round, sourceUrl)
         }
     }
 
@@ -570,6 +619,7 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 selections = sourceSelectedOptions(sourceUrl),
                 replaceAllOptions = true,
                 allowFreshInvalidated = true,
+                reportError = true,
             )
             val pool = searchPool ?: initSearchPool().also { searchPool = it }
             val launched = scope.launch(pool, start = CoroutineStart.LAZY) {
@@ -670,6 +720,7 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
             selections = sourceSelectedOptions(url),
             replaceAllOptions = nextPageUrl == null,
             allowFreshInvalidated = page == 1 && nextPageUrl == null,
+            reportError = bookSources.size == 1,
         )
     }
 
@@ -790,6 +841,7 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                     selections = sourceSelectedOptions(sourceUrl),
                     replaceAllOptions = nextUrl == null,
                     allowFreshInvalidated = page == 1 && nextUrl == null,
+                    reportError = bookSources.size == 1,
                 )
             } else {
                 pausedRequests.remove(sourceUrl)

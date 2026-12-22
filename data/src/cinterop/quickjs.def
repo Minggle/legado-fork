@@ -116,3 +116,10 @@ void qjs_FreeBytecodeBuf(JSContext *ctx, uintptr_t buf) {
 JSValue qjs_ReadBytecode(JSContext *ctx, const char src[], size_t len) {
     return JS_ReadObject(ctx, (const uint8_t *)src, len, JS_READ_OBJ_BYTECODE);
 }
+
+// ---- Promise 微任务泵送 (JS_ExecutePendingJob 出参 JSContext** 跨端映射适配) ----
+// 返回: 1=成功执行 1 个 job, 0=队列为空, <0=job 抛异常 (异常已挂在 ctx slot)
+int qjs_ExecutePendingJob(JSRuntime *rt) {
+    JSContext *jobCtx = NULL;
+    return JS_ExecutePendingJob(rt, &jobCtx);
+}

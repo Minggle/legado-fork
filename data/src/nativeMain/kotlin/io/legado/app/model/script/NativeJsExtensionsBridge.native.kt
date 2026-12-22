@@ -228,6 +228,7 @@ object NativeJsExtensionsBridge {
             is Sign -> "__createSignObj"
             is QueryTTF -> "__createQueryTTFObj"
             is StrResponse -> "__createStrResponseObj"
+            is Connection.Response -> "__createRespObj"
             is JsURL -> "__createJsUrlObj"
             // 复杂对象属性桥 (NativeJsPropertyBridge): 工厂带属性 getter
             // RSS 拦截 JS 专属: RssJsApi 分支须在 BaseSource 之前 (RssJsExtensionsNative 同时是两者),
@@ -378,8 +379,17 @@ object NativeJsExtensionsBridge {
                 val bytes = jsArrayToByteArray(ctx, argsArray)
                 stringToJsValue(ctx, obj.bytesToStr(bytes))
             }
+            obj is JsExtensionsCommon && methodId == 7 -> {
+                // encodeURI(str)
+                stringToJsValue(ctx, obj.encodeURI(args.getString(0)))
+            }
+            obj is JsExtensionsCommon && methodId == 13 -> {
+                // strToBytes(str, charset) → ByteArray → JS Array
+                val charset = (args.getOrNull(1) as? String)?.takeIf { it.isNotBlank() } ?: "UTF-8"
+                byteArrayToJsArray(ctx, obj.strToBytes(args.getString(0), charset))
+            }
             obj is JsExtensionsCommon && methodId == 14 -> {
-                // bytesToStr(bytes, charset) — bytes 为 args[0] (JS Array)
+                // bytesToStr(bytes, charset) — bytes 为 args[0] (JS Array 或 Uint8Array)
                 val bytes = args.getOrNull(0).toBytesOrNull() ?: ByteArray(0)
                 stringToJsValue(ctx, obj.bytesToStr(bytes, args.getString(1)))
             }
@@ -402,6 +412,18 @@ object NativeJsExtensionsBridge {
             obj is JsExtensionsCommon && methodId == 17 -> {
                 // base64Encode(str, flags)
                 stringToJsValue(ctx, obj.base64Encode(args.getString(0), (args.getOrNull(1) as? Number)?.toInt() ?: 2))
+            }
+            obj is JsExtensionsCommon && methodId == 19 -> {
+                // encodeURI(str, enc)
+                val enc = (args.getOrNull(1) as? String)?.takeIf { it.isNotBlank() } ?: "UTF-8"
+                stringToJsValue(ctx, obj.encodeURI(args.getString(0), enc))
+            }
+            obj is JsExtensionsCommon && methodId == 22 -> {
+                // toURL(url[, baseUrl]) → JsURL handle (JS 层 __createJsUrlObj 包装)
+                val baseUrl = args.getOrNull(1) as? String
+                val jsUrl = if (baseUrl != null) obj.toURL(args.getString(0), baseUrl)
+                else obj.toURL(args.getString(0))
+                qjs_NewFloat64(ctx, registerScopedObject(jsUrl).toDouble())
             }
             obj is JsExtensionsCommon && methodId == 23 -> {
                 // getSource() → BaseSource handle (0 = null, JS 层 __createBaseSourceObj 包装)
@@ -515,7 +537,7 @@ object NativeJsExtensionsBridge {
             // ============ JsCryptoProviders 摘要/HMAC 面 (100-199) ============
             // 平台实现在 registerNativeJsEngines 注册 (JsCryptoProviderNative, 复用 MD5Utils /
             // NativeDigestOps/NativeHmacOps), 与 JsExtensionsCommon 默认方法同源, 保证 java.md5Encode 等与 Android 端同结果
-            methodId in 101..106 -> {
+            methodId in 101..107 -> {
                 val enc = JsCryptoProviders.get()
                 when (methodId) {
                     101 -> stringToJsValue(ctx, enc.md5Encode(args.getString(0)))
@@ -524,7 +546,7 @@ object NativeJsExtensionsBridge {
                     104 -> stringToJsValue(ctx, enc.digestBase64Str(args.getString(0), args.getString(1)))
                     105 -> stringToJsValue(ctx, enc.HMacHex(args.getString(0), args.getString(1), args.getString(2)))
                     106 -> stringToJsValue(ctx, enc.HMacBase64(args.getString(0), args.getString(1), args.getString(2)))
-                    // 107: digestHex(ByteArray, algorithm) — 原始字节摘要, 入参走 JS Array→ByteArray
+                    // 107: digestHex(ByteArray, algorithm) — 原始字节摘要, 入参支持 JS Array 或 Uint8Array
                     107 -> stringToJsValue(
                         ctx,
                         enc.digestHex(args.getOrNull(0).toBytesOrNull() ?: ByteArray(0), args.getString(1))
@@ -602,13 +624,19 @@ object NativeJsExtensionsBridge {
 
             // ============ AsymmetricCrypto 对象方法 (1100-1199, iOS Security.framework / 鸿蒙 napi 桥接) ============
             obj is AsymmetricCrypto && methodId == 1101 -> {
-                // setPrivateKey(key) → this
-                obj.setPrivateKey(args.getString(0))
+                // setPrivateKey(key: String | ByteArray) → this
+                when (val key = args.getDataArg(0)) {
+                    is ByteArray -> obj.setPrivateKey(key)
+                    else -> obj.setPrivateKey(key.toString())
+                }
                 qjs_NewFloat64(ctx, 1.0) // JS 层返回 this, 此处不实际使用
             }
             obj is AsymmetricCrypto && methodId == 1102 -> {
-                // setPublicKey(key) → this
-                obj.setPublicKey(args.getString(0))
+                // setPublicKey(key: String | ByteArray) → this
+                when (val key = args.getDataArg(0)) {
+                    is ByteArray -> obj.setPublicKey(key)
+                    else -> obj.setPublicKey(key.toString())
+                }
                 qjs_NewFloat64(ctx, 1.0)
             }
             obj is AsymmetricCrypto && methodId == 1103 -> {
@@ -639,13 +667,19 @@ object NativeJsExtensionsBridge {
 
             // ============ Sign 对象方法 (1200-1299, iOS Security.framework 真实 / 鸿蒙 napi) ============
             obj is Sign && methodId == 1201 -> {
-                // setPrivateKey(key) → this
-                obj.setPrivateKey(args.getString(0))
+                // setPrivateKey(key: String | ByteArray) → this
+                when (val key = args.getDataArg(0)) {
+                    is ByteArray -> obj.setPrivateKey(key)
+                    else -> obj.setPrivateKey(key.toString())
+                }
                 qjs_NewFloat64(ctx, 1.0)
             }
             obj is Sign && methodId == 1202 -> {
-                // setPublicKey(key) → this
-                obj.setPublicKey(args.getString(0))
+                // setPublicKey(key: String | ByteArray) → this
+                when (val key = args.getDataArg(0)) {
+                    is ByteArray -> obj.setPublicKey(key)
+                    else -> obj.setPublicKey(key.toString())
+                }
                 qjs_NewFloat64(ctx, 1.0)
             }
             obj is NativeSign && methodId == 1203 -> {
@@ -775,13 +809,35 @@ object NativeJsExtensionsBridge {
 
             // ============ Connection.Response 对象方法 (700-799, java.get/head/post 返回值) ============
             // 规整方法已由 KSP 生成表接管 (5000+ 段); 以下为无法模板化的特例:
-            // 704 url() URL→String; 712 method() 枚举 .name
+            // 704 url() URL→String; 706 headers() / headers(name); 712 method() 枚举 .name
             obj is Connection.Response && methodId == 704 -> stringToJsValue(ctx, obj.url()?.toString())
+            obj is Connection.Response && methodId == 706 -> {
+                if (args.isNotEmpty()) {
+                    val name = args.getOrNull(0)?.toString() ?: ""
+                    val arr = JS_NewArray(ctx)
+                    obj.headers(name).forEachIndexed { i, v ->
+                        JS_SetPropertyUint32(ctx, arr, i.toUInt(), stringToJsValue(ctx, v))
+                    }
+                    arr
+                } else {
+                    stringToJsValue(ctx, GSON.toJson(obj.headers()))
+                }
+            }
             obj is Connection.Response && methodId == 712 -> stringToJsValue(ctx, obj.method().name)
 
+            obj is JsExtensionsCommon && methodId == 402 -> {
+                // log(msg) — JS 包装层原样返回 msg
+                obj.log(args.getOrNull(0))
+                jsUndefined()
+            }
             obj is JsExtensionsCommon && methodId == 403 -> {
                 // logType(any)
                 obj.logType(args.getOrNull(0))
+                jsUndefined()
+            }
+            obj is JsExtensionsCommon && methodId == 407 -> {
+                // openUrl(url[, mimeType])
+                obj.openUrl(args.getString(0), args.getOrNull(1) as? String)
                 jsUndefined()
             }
             obj is JsExtensionsCommon && methodId == 408 -> {
@@ -834,6 +890,23 @@ object NativeJsExtensionsBridge {
                 stringToJsValue(ctx, obj.replaceFont(args.getString(0), err, cor, filter))
             }
 
+            obj is JsExtensionsCommon && methodId == 603 -> {
+                // readTxtFile(path[, charsetName])
+                val charset = args.getOrNull(1) as? String
+                val text = if (!charset.isNullOrBlank()) obj.readTxtFile(args.getString(0), charset)
+                else obj.readTxtFile(args.getString(0))
+                stringToJsValue(ctx, text)
+            }
+            obj is JsExtensionsCommon && methodId == 610 -> {
+                // getZipStringContent(url, path[, charsetName])
+                val charset = args.getOrNull(2) as? String
+                val text = if (!charset.isNullOrBlank()) {
+                    obj.getZipStringContent(args.getString(0), args.getString(1), charset)
+                } else {
+                    obj.getZipStringContent(args.getString(0), args.getString(1))
+                }
+                stringToJsValue(ctx, text)
+            }
             obj is JsExtensionsCommon && methodId == 613 -> {
                 // decompressString(data, format[, charsetName]) — charsetName 缺省/空串时按内容自动检测编码
                 stringToJsValue(
@@ -844,6 +917,13 @@ object NativeJsExtensionsBridge {
                         args.getOrNull(2) as? String ?: ""
                     )
                 )
+            }
+            obj is JsExtensionsCommon && methodId == 616 -> {
+                // downloadFile(url) 或 deprecated downloadFile(hexContent, url)
+                val second = args.getOrNull(1) as? String
+                val path = if (!second.isNullOrBlank()) obj.downloadFile(args.getString(0), second)
+                else obj.downloadFile(args.getString(0))
+                stringToJsValue(ctx, path)
             }
             obj is JsExtensionsCommon && methodId == 617 -> {
                 // cacheFile(urlStr[, saveTime])
@@ -970,8 +1050,8 @@ function __createJavaObj(handle) {
     obj.md5Encode = function(str) { return __nativeDispatch(handle, 101, [str]); };
     obj.md5Encode16 = function(str) { return __nativeDispatch(handle, 102, [str]); };
     obj.digestHex = function(data, algorithm) {
-        // 原始字节入参(JS Array)走 107 字节版, 字符串走 103
-        return __nativeDispatch(handle, (data instanceof Array) ? 107 : 103, [data, algorithm]);
+        // 原始字节入参 (JS Array 或 Uint8Array/TypedArray) 走 107 字节版, 字符串走 103
+        return __nativeDispatch(handle, (data instanceof Array || ArrayBuffer.isView(data)) ? 107 : 103, [data, algorithm]);
     };
     obj.digestBase64Str = function(data, algorithm) { return __nativeDispatch(handle, 104, [data, algorithm]); };
     obj.HMacHex = function(data, algorithm, key) { return __nativeDispatch(handle, 105, [data, algorithm, key]); };
@@ -1170,8 +1250,15 @@ function __createRespObj(handle) {
     var obj = {};
     obj.__h = handle;
     // Connection.Response 方法面: 规整方法由生成表注入 (下方标记处);
-    // 手写特例 704 url() (URL→String) / 712 method() (枚举 .name)
+    // 手写特例 704 url() (URL→String) / 706 headers() / headers(name) / 712 method() (枚举 .name)
     obj.url = function() { return __nativeDispatch(handle, 704, []); };
+    obj.headers = function(name) {
+        if (arguments.length >= 1 && name !== undefined && name !== null) {
+            return __nativeDispatch(handle, 706, [name]);
+        }
+        var s = __nativeDispatch(handle, 706, []);
+        return (s === null || s === undefined) ? null : __wrapJsonMap(JSON.parse(s));
+    };
     obj.method = function() { return __nativeDispatch(handle, 712, []); };
     // @@methods:__createRespObj@@
     return obj;
@@ -1277,42 +1364,12 @@ function __createJsUrlObj(handle) {
         return qjs_NewString(ctx, s)
     }
 
-    /** JSValue → String (qjs_ToCString + qjs_FreeCString) */
-    private fun jsValueToString(ctx: CPointer<JSContext>, v: CValue<JSValue>): String {
-        val cstr = qjs_ToCString(ctx, v) ?: return ""
-        return try {
-            cstr.toKString()
-        } finally {
-            qjs_FreeCString(ctx, cstr)
-        }
-    }
-
     /**
-     * JSValue → Kotlin 值 (基本类型 + Array + String; null/undefined → null, boolean → Boolean)。
-     *
-     * 带深度上限: 本转换与 [jsArrayToList] 互相递归, 而 JS 数组可自引用
-     * (`var a=[]; a[0]=a`), 无上限会无限递归直至写穿线程栈闪退。
+     * JSValue → Kotlin 值 (委托 [NativeJsEngine.fromJsValue], 支持基本类型 / Uint8Array /
+     * 桥接对象 / Array / plain JS object → NativeNativeObject, 带深度上限)。
      */
-    private fun fromJsValue(ctx: CPointer<JSContext>, v: CValue<JSValue>, depth: Int = 0): Any? {
-        if (depth > MAX_JS_DEPTH) throw NativeScriptException(JS_DEPTH_ERROR_MESSAGE)
-        if (qjs_IsNull(v) != 0 || qjs_IsUndefined(v) != 0) {
-            return null
-        }
-        if (qjs_IsBool(v) != 0) {
-            return qjs_ValueGetBool(v) != 0
-        }
-        if (qjs_IsNumber(v) != 0) {
-            return readJsNumberValue(v)
-        }
-        if (qjs_IsString(v) != 0) {
-            return jsValueToString(ctx, v)
-        }
-        if (JS_IsArray(v)) {
-            return jsArrayToList(ctx, v, depth)
-        }
-        // 其他类型 fallback 到字符串
-        return jsValueToString(ctx, v)
-    }
+    private fun fromJsValue(ctx: CPointer<JSContext>, v: CValue<JSValue>, depth: Int = 0): Any? =
+        NativeJsEngine.fromJsValue(ctx, v, depth)
 
     /** 构造 JS undefined JSValue */
     private fun jsUndefined(): CValue<JSValue> = cValue {
@@ -1352,50 +1409,56 @@ function __createJsUrlObj(handle) {
     private fun List<Any?>.getStringOrNull(index: Int): String? =
         getOrNull(index) as? String
 
-    /** data 参数: Utf8String 直传, JS Array → ByteArray, 其余 null (queryTTF 等可空数据参数)。 */
+    /** data 参数: Utf8String/ByteArray 直传, JS Array → ByteArray, 其余 null (queryTTF 等可空数据参数)。 */
     private fun List<Any?>.getDataArgOrNull(index: Int): Any? = when (val v = getOrNull(index)) {
         is String -> v
+        is ByteArray -> v
         is List<*> -> ByteArray(v.size) { (v[it] as? Number)?.toInt()?.toByte() ?: 0 }
         else -> null
     }
 
-    /** 取 data 参数: Utf8String 直传, JS Array → ByteArray, 其余归一为空串 (与 getString 同宽松策略)。 */
+    /** 取 data 参数: Utf8String/ByteArray 直传, JS Array → ByteArray, 其余归一为空串 (与 getString 同宽松策略)。 */
     private fun List<Any?>.getDataArg(index: Int): Any = when (val v = getOrNull(index)) {
         is String -> v
+        is ByteArray -> v
         is List<*> -> ByteArray(v.size) { (v[it] as? Number)?.toInt()?.toByte() ?: 0 }
         else -> ""
     }
 
-    /** key/iv 参数转字节: Utf8String → UTF-8 字节, JS Array → ByteArray, null/undefined → null。 */
+    /** key/iv 参数转字节: Utf8String → UTF-8 字节, ByteArray 直传, JS Array → ByteArray, null/undefined → null。 */
     private fun Any?.toBytesOrNull(): ByteArray? = when (this) {
         is String -> encodeToByteArray()
+        is ByteArray -> this
         is List<*> -> ByteArray(size) { (this[it] as? Number)?.toInt()?.toByte() ?: 0 }
         else -> null
     }
 
-    // ============ 规则引擎核心方法 (AnalyzeRuleCore / AnalyzeUrlCore 共用, [X4] 补齐) ============
+    // ============ 规则引擎核心方法 (AnalyzeRuleCore / AnalyzeUrlCore / BaseSource 共用) ============
 
     private fun Any.corePut(key: String, value: String): String = when (this) {
         is AnalyzeRuleCore -> put(key, value)
         is AnalyzeUrlCore -> put(key, value)
+        is BaseSource -> put(key, value)
         else -> value
     }
 
     private fun Any.coreGet(key: String): String = when (this) {
         is AnalyzeRuleCore -> get(key)
         is AnalyzeUrlCore -> get(key)
+        is BaseSource -> get(key)
         else -> ""
     }
 
     private fun Any.coreEvalJS(jsStr: String): Any? = when (this) {
         is AnalyzeRuleCore -> evalJS(jsStr)
         is AnalyzeUrlCore -> evalJS(jsStr)
+        is BaseSource -> evalJS(jsStr)
         else -> null
     }
 
     /**
      * 任意 Kotlin 值 → JSValue (evalJS 返回值用):
-     * 基本类型直转; Map/List 递归构造 JS 对象/数组 (JS_SetProperty 转移所有权, 不额外 free);
+     * 基本类型直转; ByteArray 转 Uint8Array; Map/List 递归构造 JS 对象/数组 (JS_SetProperty 转移所有权, 不额外 free);
      * 其余对象 toString 降级 (与 JVM 反射包装的差异, 复杂对象不可桥接)。
      */
     private fun anyToJs(ctx: CPointer<JSContext>, value: Any?): CValue<JSValue> = when (value) {
@@ -1406,6 +1469,7 @@ function __createJsUrlObj(handle) {
             val d = value.toDouble()
             if (d.isNaN() || d.isInfinite()) jsNull() else qjs_NewFloat64(ctx, d)
         }
+        is ByteArray -> NativeJsEngine.byteArrayToJsUint8Array(ctx, value)
 
         is Map<*, *> -> {
             val obj = JS_NewObject(ctx)

@@ -74,131 +74,135 @@ object BookContent {
         val nextUrlList = arrayListOf(redirectUrl)
         val contentRule = bookSource.contentRule
         val analyzeRule = AnalyzeRuleFactories.create(book, bookSource)
-        analyzeRule.setContent(body, baseUrl)
-        analyzeRule.setRedirectUrl(redirectUrl)
-        analyzeRule.coroutineContext = currentCoroutineContext()
-        analyzeRule.chapter = bookChapter
-        analyzeRule.nextChapterUrl = mNextChapterUrl
-        currentCoroutineContext().ensureActive()
-        val titleRule = contentRule.title
-        val parsedTitle = if (titleRule.isNullOrBlank()) {
-            null
-        } else try {
-            analyzeRule.getString(titleRule)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "获取标题出错, ${e.message}")
-            null
-        }
-        val workingChapter = parsedTitle?.takeIf { it.isNotBlank() && it != originalTitle }
-            ?.let { bookChapter.copy(title = it) }
-            ?: bookChapter
-        if (workingChapter !== bookChapter) analyzeRule.chapter = workingChapter
-        var contentData = analyzeContent(
-            book, baseUrl, body, contentRule, workingChapter, bookSource, mNextChapterUrl
-        )
-        contentList.add(contentData.first)
-        if (contentData.second.isNotEmpty() && mNextChapterUrl == null && workingChapter.index < book.totalChapterNum - 1) throw Exception(
-            "未传入下一章节URL"
-        )
+        return try {
+            analyzeRule.setContent(body, baseUrl)
+            analyzeRule.setRedirectUrl(redirectUrl)
+            analyzeRule.coroutineContext = currentCoroutineContext()
+            analyzeRule.chapter = bookChapter
+            analyzeRule.nextChapterUrl = mNextChapterUrl
+            currentCoroutineContext().ensureActive()
+            val titleRule = contentRule.title
+            val parsedTitle = if (titleRule.isNullOrBlank()) {
+                null
+            } else try {
+                analyzeRule.getString(titleRule)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "获取标题出错, ${e.message}")
+                null
+            }
+            val workingChapter = parsedTitle?.takeIf { it.isNotBlank() && it != originalTitle }
+                ?.let { bookChapter.copy(title = it) }
+                ?: bookChapter
+            if (workingChapter !== bookChapter) analyzeRule.chapter = workingChapter
+            var contentData = analyzeContent(
+                book, baseUrl, body, contentRule, workingChapter, bookSource, mNextChapterUrl
+            )
+            contentList.add(contentData.first)
+            if (contentData.second.isNotEmpty() && mNextChapterUrl == null && workingChapter.index < book.totalChapterNum - 1) throw Exception(
+                "未传入下一章节URL"
+            )
 
-        if (contentData.second.size == 1) {
-            var nextUrl = contentData.second[0]
-            while (nextUrl.isNotEmpty() && !nextUrlList.contains(nextUrl)) {
-                if (!mNextChapterUrl.isNullOrEmpty() && NetworkUtils.getAbsoluteURL(
-                        redirectUrl, nextUrl
-                    ) == NetworkUtils.getAbsoluteURL(redirectUrl, mNextChapterUrl)
-                ) break
-                nextUrlList.add(nextUrl)
-                currentCoroutineContext().ensureActive()
-                val analyzeUrl = AnalyzeUrlFactories.create(
-                    rawUrl = nextUrl,
-                    source = bookSource,
-                    ruleData = book,
-                    coroutineContext = currentCoroutineContext()
-                )
-                val res = analyzeUrl.getStrResponseAwait() //控制并发访问
-                res.body?.let { nextBody ->
-                    contentData = analyzeContent(
+            if (contentData.second.size == 1) {
+                var nextUrl = contentData.second[0]
+                while (nextUrl.isNotEmpty() && !nextUrlList.contains(nextUrl)) {
+                    if (!mNextChapterUrl.isNullOrEmpty() && NetworkUtils.getAbsoluteURL(
+                            redirectUrl, nextUrl
+                        ) == NetworkUtils.getAbsoluteURL(redirectUrl, mNextChapterUrl)
+                    ) break
+                    nextUrlList.add(nextUrl)
+                    currentCoroutineContext().ensureActive()
+                    val analyzeUrl = AnalyzeUrlFactories.create(
+                        rawUrl = nextUrl,
+                        source = bookSource,
+                        ruleData = book,
+                        coroutineContext = currentCoroutineContext()
+                    )
+                    val res = analyzeUrl.getStrResponseAwait() //控制并发访问
+                    res.body?.let { nextBody ->
+                        contentData = analyzeContent(
+                            book,
+                            nextUrl,
+                            nextBody,
+                            contentRule,
+                            workingChapter,
+                            bookSource,
+                            mNextChapterUrl,
+                            printLog = false
+                        )
+                        nextUrl = if (contentData.second.isNotEmpty()) contentData.second[0] else ""
+                        contentList.add(contentData.first)
+                        SourceDebugLoggers.log(bookSource.bookSourceUrl, "第${contentList.size}页完成")
+                    }
+                }
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇本章总页数:${nextUrlList.size}")
+            } else if (contentData.second.size > 1) {
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇并发解析正文,总页数:${contentData.second.size}")
+                flow {
+                    for (urlStr in contentData.second) {
+                        emit(urlStr)
+                    }
+                }.mapAsync(minOf(AppConfigProviders.get().threadCount, AppConst.MAX_THREAD)) { urlStr ->
+                    val analyzeUrl = AnalyzeUrlFactories.create(
+                        rawUrl = urlStr,
+                        source = bookSource,
+                        ruleData = book,
+                        coroutineContext = currentCoroutineContext()
+                    )
+                    val res = analyzeUrl.getStrResponseAwait() //控制并发访问
+                    analyzeContent(
                         book,
-                        nextUrl,
-                        nextBody,
+                        urlStr,
+                        res.body!!,
                         contentRule,
                         workingChapter,
                         bookSource,
                         mNextChapterUrl,
+                        getNextPageUrl = false,
                         printLog = false
-                    )
-                    nextUrl = if (contentData.second.isNotEmpty()) contentData.second[0] else ""
-                    contentList.add(contentData.first)
-                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "第${contentList.size}页完成")
+                    ).first
+                }.collect {
+                    currentCoroutineContext().ensureActive()
+                    contentList.add(it)
                 }
             }
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇本章总页数:${nextUrlList.size}")
-        } else if (contentData.second.size > 1) {
-            SourceDebugLoggers.log(bookSource.bookSourceUrl, "◇并发解析正文,总页数:${contentData.second.size}")
-            flow {
-                for (urlStr in contentData.second) {
-                    emit(urlStr)
-                }
-            }.mapAsync(minOf(AppConfigProviders.get().threadCount, AppConst.MAX_THREAD)) { urlStr ->
-                val analyzeUrl = AnalyzeUrlFactories.create(
-                    rawUrl = urlStr,
-                    source = bookSource,
-                    ruleData = book,
-                    coroutineContext = currentCoroutineContext()
+            var contentStr = contentList.joinToString("\n")
+            if (!book.isVideo && !book.isAudio && !book.isRss) contentStr =
+                HtmlFormatter.formatKeepImg(contentStr, redirectUrl)
+            //全文替换
+            val replaceRegex = contentRule.replaceRegex
+            if (!replaceRegex.isNullOrEmpty()) {
+                contentStr = contentStr.split(AppPattern.LFRegex).joinToString("\n") { it.trim() }
+                contentStr = analyzeRule.getString(replaceRegex, contentStr)
+                contentStr = contentStr.split(AppPattern.LFRegex).joinToString("\n") { "　　$it" }
+            }
+            SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取章节名称")
+            SourceDebugLoggers.log(bookSource.bookSourceUrl, "└${workingChapter.title}")
+            SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取正文内容")
+            SourceDebugLoggers.log(bookSource.bookSourceUrl, "└\n$contentStr")
+            if (!workingChapter.isVolume && contentStr.isBlank()) {
+                throw ContentEmptyException("内容为空")
+            }
+            currentCoroutineContext().ensureActive()
+            if (needSave || saveTitleOnly) {
+                BookHelpShared.saveContentIfCurrentSource(
+                    bookSource, book, workingChapter, contentStr, originalTitle, needSave,
                 )
-                val res = analyzeUrl.getStrResponseAwait() //控制并发访问
-                analyzeContent(
-                    book,
-                    urlStr,
-                    res.body!!,
-                    contentRule,
-                    workingChapter,
-                    bookSource,
-                    mNextChapterUrl,
-                    getNextPageUrl = false,
-                    printLog = false
-                ).first
-            }.collect {
-                currentCoroutineContext().ensureActive()
-                contentList.add(it)
             }
-        }
-        var contentStr = contentList.joinToString("\n")
-        if (!book.isVideo && !book.isAudio && !book.isRss) contentStr =
-            HtmlFormatter.formatKeepImg(contentStr, redirectUrl)
-        //全文替换
-        val replaceRegex = contentRule.replaceRegex
-        if (!replaceRegex.isNullOrEmpty()) {
-            contentStr = contentStr.split(AppPattern.LFRegex).joinToString("\n") { it.trim() }
-            contentStr = analyzeRule.getString(replaceRegex, contentStr)
-            contentStr = contentStr.split(AppPattern.LFRegex).joinToString("\n") { "　　$it" }
-        }
-        SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取章节名称")
-        SourceDebugLoggers.log(bookSource.bookSourceUrl, "└${workingChapter.title}")
-        SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取正文内容")
-        SourceDebugLoggers.log(bookSource.bookSourceUrl, "└\n$contentStr")
-        if (!workingChapter.isVolume && contentStr.isBlank()) {
-            throw ContentEmptyException("内容为空")
-        }
-        currentCoroutineContext().ensureActive()
-        if (needSave || saveTitleOnly) {
-            BookHelpShared.saveContentIfCurrentSource(
-                bookSource, book, workingChapter, contentStr, originalTitle, needSave,
-            )
-        }
-        if (workingChapter !== bookChapter) {
-            bookChapter.title = workingChapter.title
-            bookChapter.titleMD5 = null
-            if (bookChapter.variable != workingChapter.variable) {
-                bookChapter.variableMap.clear()
-                bookChapter.variableMap.putAll(workingChapter.variableMap)
-                bookChapter.variable = workingChapter.variable
+            if (workingChapter !== bookChapter) {
+                bookChapter.title = workingChapter.title
+                bookChapter.titleMD5 = null
+                if (bookChapter.variable != workingChapter.variable) {
+                    bookChapter.variableMap.clear()
+                    bookChapter.variableMap.putAll(workingChapter.variableMap)
+                    bookChapter.variable = workingChapter.variable
+                }
             }
+            contentStr
+        } finally {
+            analyzeRule.close()
         }
-        return contentStr
     }
 
     @Throws(Exception::class)
@@ -214,24 +218,28 @@ object BookContent {
         printLog: Boolean = true
     ): Pair<String, List<String>> {
         val analyzeRule = AnalyzeRuleFactories.create(book, bookSource)
-        analyzeRule.setContent(body, baseUrl)
-        analyzeRule.coroutineContext = currentCoroutineContext()
-        analyzeRule.nextChapterUrl = nextChapterUrl
-        val nextUrlList = arrayListOf<String>()
-        analyzeRule.chapter = chapter
-        //获取正文
-        val content = analyzeRule.getString(contentRule.content, unescape = false)
-        //获取下一页链接
-        if (getNextPageUrl) {
-            val nextUrlRule = contentRule.nextContentUrl
-            if (!nextUrlRule.isNullOrEmpty()) {
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取正文下一页链接", printLog)
-                analyzeRule.getStringList(nextUrlRule, isUrl = true)?.let {
-                    nextUrlList.addAll(it)
+        return try {
+            analyzeRule.setContent(body, baseUrl)
+            analyzeRule.coroutineContext = currentCoroutineContext()
+            analyzeRule.nextChapterUrl = nextChapterUrl
+            val nextUrlList = arrayListOf<String>()
+            analyzeRule.chapter = chapter
+            //获取正文
+            val content = analyzeRule.getString(contentRule.content, unescape = false)
+            //获取下一页链接
+            if (getNextPageUrl) {
+                val nextUrlRule = contentRule.nextContentUrl
+                if (!nextUrlRule.isNullOrEmpty()) {
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取正文下一页链接", printLog)
+                    analyzeRule.getStringList(nextUrlRule, isUrl = true)?.let {
+                        nextUrlList.addAll(it)
+                    }
+                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "└" + nextUrlList.joinToString("，"), printLog)
                 }
-                SourceDebugLoggers.log(bookSource.bookSourceUrl, "└" + nextUrlList.joinToString("，"), printLog)
             }
+            Pair(content, nextUrlList)
+        } finally {
+            analyzeRule.close()
         }
-        return Pair(content, nextUrlList)
     }
 }

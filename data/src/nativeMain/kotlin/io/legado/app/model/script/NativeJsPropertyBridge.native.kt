@@ -1104,7 +1104,11 @@ function __createElementObj(handle) {
         null -> jsNull()
         is String -> stringToJsValue(ctx, value)
         is Boolean -> qjs_NewBool(ctx, if (value) 1 else 0)
-        is Number -> qjs_NewFloat64(ctx, value.toDouble())
+        is Number -> {
+            val d = value.toDouble()
+            if (d.isNaN() || d.isInfinite()) jsNull() else qjs_NewFloat64(ctx, d)
+        }
+        is ByteArray -> NativeJsEngine.byteArrayToJsUint8Array(ctx, value)
         is Map<*, *> -> {
             val obj = JS_NewObject(ctx)
             for ((k, v) in value) {

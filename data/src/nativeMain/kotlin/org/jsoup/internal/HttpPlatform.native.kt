@@ -48,7 +48,7 @@ internal actual fun buildPlatformClient(
         .readTimeout(request.timeout().toLong().milliseconds)
         .followRedirects(request.followRedirects())
     if (shared != null) {
-        // jvm 端清掉共享 client 的 callTimeout(15s); native 端 0 = 未配置 → 默认 15s (尽力对齐)
+        // 清掉共享 client 的 callTimeout(15s), 使 jsoup 的 readTimeout 生效 (Duration.ZERO = 不限)
         builder.callTimeout(Duration.ZERO)
     }
     return builder.build()
