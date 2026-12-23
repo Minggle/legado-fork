@@ -8,6 +8,7 @@ import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.darwin.Darwin
 import io.ktor.client.engine.http
 import platform.Foundation.NSURLRequestReloadIgnoringLocalCacheData
+import platform.Foundation.setHTTPShouldHandleCookies
 import kotlin.io.encoding.Base64
 
 /**

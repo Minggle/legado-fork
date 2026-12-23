@@ -366,7 +366,7 @@ private fun buildPooledKtorClient(
     return client to proxyAuthHeader
 }
 
-private fun prepareHop(request: HttpRequestBuilder) {
+private suspend fun prepareHop(request: HttpRequestBuilder) {
     request.attributes.getOrNull(PrevHopAttributeKey)?.let { prev ->
         if ((prev.status == 303 && request.method != HttpMethod.Head) ||
             ((prev.status == 301 || prev.status == 302) && request.method == HttpMethod.Post)
