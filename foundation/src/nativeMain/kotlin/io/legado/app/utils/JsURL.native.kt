@@ -49,7 +49,7 @@ actual class JsURL actual constructor(url: String, baseUrl: String?) {
         val scheme = url.substring(0, schemeEnd).lowercase()
         val afterScheme = url.substring(schemeEnd + 3)
         // 找 host 结束位置
-        val hostEnd = indexOfAny(afterScheme, charArrayOf('/', '?', '#'))
+        val hostEnd = indexOfAnyChar(afterScheme, charArrayOf('/', '?', '#'))
         val authority = if (hostEnd < 0) afterScheme else afterScheme.substring(0, hostEnd)
         // 分离 userinfo、host 和 port (兼容 user:pass@host 与 IPv6 [...])
         val (hostOnly, portStr) = splitAuthority(authority)
